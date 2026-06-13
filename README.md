@@ -162,6 +162,13 @@ all highlights into PDF file"** in that same menu to push highlights you've alre
   the close write, the pending removals are remembered and finished the next time you open
   the book. Erasing a text highlight also removes the copy the manual action saved into the
   PDF.
+- **Annotation text becomes the PDF comment.** When an annotation group has text (recognized
+  handwriting or text you typed, stored in the v5 strokes file), that text is written as the
+  `/Contents` of one of the group's ink annotations, so any PDF reader shows it in its comment
+  list. The text comes first and the plugin's tag stays on the last line, which is how erase and
+  undo keep finding the annotation. If you recognize or edit the text after the ink was already
+  saved, the next save (the per-page action, or the one on close) replaces that annotation with
+  an updated copy. Pencil files written before v5 load unchanged.
 - **Ink from elsewhere is left alone.** The plugin only ever deletes the annotations of its
   own strokes. Ink added in other apps, or by Pencil on another device, is never removed.
 - **Requires KOReader 2026.07 or newer.** Writing ink needs MuPDF ink symbols that

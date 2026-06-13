@@ -867,3 +867,140 @@ describe("PDF export: multi-page highlights (real main.lua)", function()
         assert.equals(0, #doc.page(2).annots)
     end)
 end)
+
+-- A group over the given strokes (already in p.strokes) with its recognized text.
+local function add_group(p, indices, text)
+    local g = { id = "g" .. (#p.annotation_groups + 1), page = p.strokes[indices[1]].page,
+                stroke_indices = indices, transcription = text }
+    table.insert(p.annotation_groups, g)
+    return g
+end
+
+local function ink_contents(doc, pageno)
+    local out = {}
+    for _, a in ipairs(doc.page(pageno).annots) do
+        if a.type == PDF_ANNOT_INK then out[#out + 1] = a.contents end
+    end
+    return out
+end
+
+describe("PDF export: annotation text as comment (strokes file v5)", function()
+    it("puts a group's transcription above the tag, on one stroke only", function()
+        local p, doc = new_pencil()
+        local a = draw(p, 1, { { x = 1, y = 1 } })
+        local b = draw(p, 1, { { x = 2, y = 2 } })
+        add_group(p, { 1, 2 }, "  hello\r\nworld  ")
+        p:autoSaveInkToPdf()
+        local c = ink_contents(doc, 1)
+        assert.equals("hello\nworld\n" .. a.annot_id, c[1])
+        assert.equals(b.annot_id, c[2])  -- the other stroke keeps the bare tag
+    end)
+
+    it("writes just the tag when there is no (or only blank) text", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } })
+        add_group(p, { 1 }, "   ")
+        p:autoSaveInkToPdf()
+        assert.same({ s.annot_id }, ink_contents(doc, 1))
+    end)
+
+    it("still erases an annotation whose /Contents carries text", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } })
+        add_group(p, { 1 }, "note")
+        p:autoSaveInkToPdf()
+        p:settleStagedStrokes(true)
+        assert.equals(1, p:deleteEmbeddedAnnotationsFor({ s }))
+        assert.equals(0, #ink_contents(doc, 1))
+        assert.is_nil(s.embedded_text)
+    end)
+
+    it("leaves other apps' ink alone even if its note ends like our text", function()
+        local p, doc = new_pencil()
+        add_ink(doc, 1, "someone else's note")
+        local s = draw(p, 1, { { x = 1, y = 1 } }, { embedded = true, annot_id = "kop-ink-mine" })
+        add_ink(doc, 1, "kop-ink-mine")
+        assert.equals(1, p:deleteEmbeddedAnnotationsFor({ s }))
+        assert.same({ "someone else's note" }, ink_contents(doc, 1))
+    end)
+
+    it("re-embeds an embedded stroke when its text appears or changes", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } })
+        local g = add_group(p, { 1 }, nil)
+        p:autoSaveInkToPdf(); p:settleStagedStrokes(true)
+        assert.equals(0, p:autoSaveInkToPdf())  -- nothing changed: nothing to do
+
+        g.transcription = "first"
+        assert.equals(1, p:autoSaveInkToPdf()); p:settleStagedStrokes(true)
+        assert.same({ "first\n" .. s.annot_id }, ink_contents(doc, 1))
+        assert.equals("first", s.embedded_text)
+        assert.equals(0, p:autoSaveInkToPdf())
+
+        g.transcription = "second"
+        assert.equals(1, p:autoSaveInkToPdf()); p:settleStagedStrokes(true)
+        assert.same({ "second\n" .. s.annot_id }, ink_contents(doc, 1))  -- replaced, not duplicated
+
+        g.transcription = nil
+        assert.equals(1, p:autoSaveInkToPdf()); p:settleStagedStrokes(true)
+        assert.same({ s.annot_id }, ink_contents(doc, 1))
+        assert.is_nil(s.embedded_text)
+    end)
+
+    it("moves the text to another stroke when its carrier is erased", function()
+        local p, doc = new_pencil()
+        local a = draw(p, 1, { { x = 1, y = 1 } })
+        local b = draw(p, 1, { { x = 2, y = 2 } })
+        add_group(p, { 1, 2 }, "kept")
+        p:autoSaveInkToPdf(); p:settleStagedStrokes(true)
+        p:deleteEmbeddedAnnotationsFor({ a })
+        a.page = nil  -- the real eraser drops the stroke; keep it out of the next save
+        p.annotation_groups[1].stroke_indices = { 2 }
+        assert.equals(1, p:autoSaveInkToPdf())
+        assert.same({ "kept\n" .. b.annot_id }, ink_contents(doc, 1))
+    end)
+
+    it("doesn't claim the text is in the file when the write fails, and retries", function()
+        local doc = new_doc({ write_fails = true })
+        local p = new_pencil({ doc = doc })
+        local s = draw(p, 1, { { x = 1, y = 1 } }, { embedded = true, annot_id = "kop-ink-old" })
+        add_ink(doc, 1, "kop-ink-old")
+        add_group(p, { 1 }, "text")
+        p:autoSaveInkToPdf()
+        p:flushPdfEdits()
+        p:settleStagedStrokes(false)
+        assert.is_nil(s.embedded_text)
+        assert.is_nil(s._staged_text)
+        assert.equals(1, p:autoSaveInkToPdf())  -- retried next time
+    end)
+
+    it("puts a refreshed stroke back to overlay if its new copy can't be built", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } }, { embedded = true, annot_id = "kop-ink-old" })
+        add_ink(doc, 1, "kop-ink-old")
+        add_group(p, { 1 }, "text")
+        W.failing.contents = true
+        p:autoSaveInkToPdf()
+        W.failing.contents = nil
+        assert.is_nil(s.embedded)  -- old copy is gone, so draw it as overlay again
+        assert.equals(0, #ink_contents(doc, 1))
+        assert.is_true(p._pdf_dirty)  -- the deletion still gets written
+    end)
+
+    it("persists the embedded text and transcription fields", function()
+        local p = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } }, {
+            embedded = true, embedded_text = "x", transcription = "x",
+            transcription_group_id = "g1", transcription_language = "en_US",
+            transcription_datetime = 5, transcription_engine = "manual",
+        })
+        local saved = p:strokeToSaveable(s)
+        assert.equals("x", saved.et)
+        assert.equals("manual", saved.transcription_engine)
+        local back = p:strokeFromSaved(saved)
+        assert.equals("x", back.embedded_text)
+        assert.equals("g1", back.transcription_group_id)
+        assert.equals("en_US", back.transcription_language)
+        assert.equals(5, back.transcription_datetime)
+    end)
+end)
