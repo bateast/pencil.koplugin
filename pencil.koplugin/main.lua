@@ -5430,6 +5430,29 @@ end
 -- recognise (and only ever delete) annotations this plugin created.
 local INK_TAG_PREFIX = "kop-ink-"
 
+-- An ink annotation's /Contents is "<comment text>\n<tag>" when its stroke
+-- carries a group's transcription, or just "<tag>" otherwise (always the case
+-- for annotations written before v5). The tag is always the last line, so the
+-- eraser finds it whatever the comment says; the text comes first so PDF
+-- readers show it as the note's text.
+local function inkTagFromContents(contents)
+    return (contents or ""):match("([^\n]*)$")
+end
+
+local function inkContents(tag, text)
+    if text and text ~= "" then return text .. "\n" .. tag end
+    return tag
+end
+
+-- Normalise a group's transcription for use as a PDF comment: no NULs, "\n"
+-- line ends, trimmed. nil when nothing is left.
+local function pdfCommentText(text)
+    if type(text) ~= "string" then return nil end
+    text = text:gsub("%z", ""):gsub("\r\n?", "\n"):match("^%s*(.-)%s*$")
+    if text == "" then return nil end
+    return text
+end
+
 -- Delete the ink annotations on the already-open `page` whose /Contents tag
 -- is in `tags` (a set). Only the given tags are touched: ink from other apps,
 -- and plugin ink this sidecar doesn't own (e.g. drawn on another device), is
@@ -5447,7 +5470,7 @@ local function deleteTaggedInk(page, tags)
         local next_annot = W.mupdf_pdf_next_annot(ctx, annot)
         if W.mupdf_pdf_annot_type(ctx, annot) == InkAnnot.PDF_ANNOT_INK then
             local cptr = W.mupdf_pdf_annot_contents(ctx, annot)
-            local tag = cptr ~= nil and ffi.string(cptr) or ""
+            local tag = inkTagFromContents(cptr ~= nil and ffi.string(cptr) or "")
             if tag:sub(1, #INK_TAG_PREFIX) == INK_TAG_PREFIX and tags[tag] then
                 page:deleteAnnotation(annot)  -- raises if MuPDF refuses
                 deleted = deleted + 1
@@ -5489,8 +5512,9 @@ local function buildInkAnnot(page, points, opts)
         and W.mupdf_pdf_set_annot_color(ctx, annot, 3, color)
         and W.mupdf_pdf_set_annot_border_width(ctx, annot, opts.width or 1.0)
         and W.mupdf_pdf_set_annot_opacity(ctx, annot, opts.opacity or 1.0)
-        -- The tag in /Contents is how erase, undo and clear find it later.
-        and W.mupdf_pdf_set_annot_contents(ctx, annot, opts.annot_id)
+        -- The tag in /Contents (last line) is how erase, undo and clear find
+        -- it later; any transcription goes above it as the comment text.
+        and W.mupdf_pdf_set_annot_contents(ctx, annot, inkContents(opts.annot_id, opts.text))
         -- Synthesize the /Rect and /AP appearance stream, so the annotation
         -- renders in any PDF viewer (not just KOReader's geometry renderer).
         and W.mupdf_pdf_update_annot(ctx, annot)
@@ -5502,8 +5526,37 @@ local function buildInkAnnot(page, points, opts)
 end
 
 -- Whether a stroke still needs embedding (neither in the file nor staged).
-local function needsEmbedding(stroke)
-    return stroke.page ~= nil and not stroke.embedded and not stroke.staged
+-- `texts` ({ [stroke] = comment text }, see Pencil:pdfCommentTexts) also makes
+-- an already-embedded stroke count when the comment text it should carry has
+-- changed since it was written (recognized, edited, or its group's text moved
+-- to it because the old carrier was erased): it is then re-embedded, which
+-- replaces the old copy by its tag.
+local function needsEmbedding(stroke, texts)
+    if stroke.page == nil or stroke.staged then return false end
+    if not stroke.embedded then return true end
+    return texts ~= nil
+        and type(stroke.page_points) == "table"
+        and stroke.embedded_text ~= texts[stroke]
+end
+
+-- { [stroke] = text }: the comment text each annotation group's transcription
+-- gives to ONE of its strokes (the first still present), so a reader's comment
+-- list shows it once per group rather than once per stroke.
+function Pencil:pdfCommentTexts()
+    local texts = {}
+    for _, group in ipairs(self.annotation_groups or {}) do
+        local text = pdfCommentText(group.transcription)
+        if text then
+            for _, idx in ipairs(group.stroke_indices or {}) do
+                local stroke = self.strokes[idx]
+                if stroke and stroke.page then
+                    texts[stroke] = text
+                    break
+                end
+            end
+        end
+    end
+    return texts
 end
 
 -- Stage the given strokes' ink into the in-memory document. Staged strokes
@@ -5523,19 +5576,20 @@ function Pencil:stageStrokesInk(strokes)
     local doc, reason = self:writablePdfDoc()
     if not doc then return 0, reason end
 
+    local texts = self:pdfCommentTexts()
     local by_page, pages = {}, {}
     for _, stroke in ipairs(strokes) do
-        local points = needsEmbedding(stroke) and stroke.page_points
+        local points = needsEmbedding(stroke, texts) and stroke.page_points
         if points then
             if not by_page[stroke.page] then
                 by_page[stroke.page] = {}
                 pages[#pages + 1] = stroke.page
             end
-            table.insert(by_page[stroke.page], { stroke = stroke, points = points })
+            table.insert(by_page[stroke.page], { stroke = stroke, points = points, text = texts[stroke] })
         end
     end
 
-    local staged = 0
+    local staged, removed = 0, 0
     for _, pageno in ipairs(pages) do
         local entries = by_page[pageno]
         local old_tags = {}
@@ -5545,17 +5599,23 @@ function Pencil:stageStrokesInk(strokes)
         local page
         local ok, err = pcall(function()
             page = doc._document:openPage(pageno)
-            deleteTaggedInk(page, old_tags)
+            removed = removed + deleteTaggedInk(page, old_tags)
             for _, e in ipairs(entries) do
                 local opts = self:strokeToInkOpts(e.stroke)
                 opts.annot_id = e.stroke.annot_id or self:nextAnnotId()
+                opts.text = e.text
                 if buildInkAnnot(page, e.points, opts) then
                     -- Keep the tag even if the write later fails: a retry
                     -- reuses it and replaces any copy that did reach the file.
                     e.stroke.annot_id = opts.annot_id
                     e.stroke.staged = true
+                    e.stroke._staged_text = e.text
                     staged = staged + 1
                 else
+                    -- A refresh already deleted the stroke's old copy above:
+                    -- it must go back to overlay ink and be retried.
+                    e.stroke.embedded = nil
+                    e.stroke.embedded_text = nil
                     logger.warn("Pencil: could not build ink annotation on page", pageno)
                 end
             end
@@ -5564,7 +5624,7 @@ function Pencil:stageStrokesInk(strokes)
         if not ok then logger.warn("Pencil: staging ink failed on page", pageno, err) end
     end
 
-    if staged > 0 then
+    if staged > 0 or removed > 0 then
         doc.is_edited = true
         self._pdf_dirty = true
         doc:resetTileCacheValidity()
@@ -5581,7 +5641,11 @@ function Pencil:settleStagedStrokes(written)
     for _, stroke in ipairs(self.strokes) do
         if stroke.staged then
             stroke.staged = nil
-            if written then stroke.embedded = true end
+            if written then
+                stroke.embedded = true
+                stroke.embedded_text = stroke._staged_text
+            end
+            stroke._staged_text = nil
         end
     end
 end
@@ -5758,8 +5822,9 @@ function Pencil:saveCurrentPageToPdf()
 
     local page = self:getCurrentPage()
     local strokes = {}
+    local texts = self:pdfCommentTexts()
     for _, stroke in ipairs(self:getStrokesForPage(page)) do
-        if needsEmbedding(stroke) then strokes[#strokes + 1] = stroke end
+        if needsEmbedding(stroke, texts) then strokes[#strokes + 1] = stroke end
     end
     -- With KOReader's "write highlights into PDF" on, highlights are already
     -- in the document; writing them again would only duplicate them.
@@ -5859,7 +5924,9 @@ function Pencil:deleteEmbeddedAnnotationsFor(strokes)
 
     for _, stroke in ipairs(strokes) do
         stroke.embedded = nil
+        stroke.embedded_text = nil
         stroke.staged = nil
+        stroke._staged_text = nil
         stroke.annot_id = nil
     end
     return deleted
@@ -6510,6 +6577,13 @@ function Pencil:strokeToSaveable(stroke)
         pz = stroke.page_zoom,
         embedded = stroke.embedded,
         annot_id = stroke.annot_id,      -- tag of its PDF annotation (for the eraser)
+        et = stroke.embedded_text,       -- comment text written into that annotation (v5)
+        -- v5: handwriting transcription of the stroke's annotation group.
+        transcription = stroke.transcription,
+        transcription_group_id = stroke.transcription_group_id,
+        transcription_language = stroke.transcription_language,
+        transcription_datetime = stroke.transcription_datetime,
+        transcription_engine = stroke.transcription_engine,
     }
 end
 
@@ -6561,6 +6635,12 @@ function Pencil:strokeFromSaved(saved)
         page_zoom = saved.pz,
         embedded = saved.embedded,
         annot_id = saved.annot_id,
+        embedded_text = saved.et,
+        transcription = saved.transcription,
+        transcription_group_id = saved.transcription_group_id,
+        transcription_language = saved.transcription_language,
+        transcription_datetime = saved.transcription_datetime,
+        transcription_engine = saved.transcription_engine,
     }
 end
 
@@ -6615,6 +6695,8 @@ function Pencil:saveStrokes()
     -- "x y x y ..." string (field `p`) instead of an array of {x=,y=} tables,
     -- cutting serialize time + file size on heavily-annotated documents. v3 and
     -- earlier (points array) still load via strokeFromSaved's fallback.
+    -- Version 5 adds the optional transcription fields (strokes and annotation
+    -- groups) and `et`; v4 files load unchanged.
     local data = {
         version = STROKES_FILE_VERSION,
         strokes = saveable_strokes,
