@@ -659,23 +659,39 @@ function Pencil:startRawStroke()
     logger.dbg("Pencil: raw stroke started")
 end
 
--- Add a point from raw input and draw it
-function Pencil:addRawPoint(x, y)
-    if not self.current_stroke then return end
-
-    local point = { x = x, y = y }
-    table.insert(self.current_stroke.points, point)
-
-    local n = #self.current_stroke.points
-
-    local width = self.current_stroke.width
-    local color = self.current_stroke.color
-    local half_w = math.floor(width / 2) + 2  -- padding for antialiasing
-
-    -- Reinvert color in night mode (if it's not black or gray)
-    if Screen.night_mode and self.current_stroke.color_name ~= "Black" and self.current_stroke.color_name ~= "Gray" then
+-- Colour a live (not yet committed) stroke is drawn in on the framebuffer:
+-- the black preview, or the stroke colour re-inverted for night mode. It can't
+-- change during a stroke, so it's worked out once and kept on the stroke
+-- (color:invert() allocates a new colour object, which used to happen on every
+-- pen sample).
+function Pencil:getLiveDrawColor(stroke)
+    local color = stroke._live_color
+    if color then return color end
+    color = stroke.color
+    if Screen.night_mode
+        and stroke.color_name ~= "Black"
+        and stroke.color_name ~= "Gray" then
         color = color:invert()
     end
+    stroke._live_color = color
+    return color
+end
+
+-- Add a point from raw input and draw it. This runs for every pen sample
+-- (hundreds a second), so it allocates as little as it can: the point itself
+-- and nothing else (the dirty region is a table kept and updated in place).
+function Pencil:addRawPoint(x, y)
+    local stroke = self.current_stroke
+    if not stroke then return end
+
+    local points = stroke.points
+    local n = #points + 1
+    points[n] = { x = x, y = y }
+
+    local width = stroke.width
+    local color = self:getLiveDrawColor(stroke)
+    local half_w = math.floor(width / 2) + 2
+    local is_highlighter = stroke.tool == TOOL_HIGHLIGHTER
 
     -- Draw to framebuffer and track dirty region
     local dirty_x, dirty_y, dirty_w, dirty_h
@@ -688,42 +704,43 @@ function Pencil:addRawPoint(x, y)
         dirty_y = y - half_w
         dirty_w = width + 4
         dirty_h = width + 4
-    elseif n >= 2 then
-        local p1 = self.current_stroke.points[n - 1]
-        local p2 = self.current_stroke.points[n]
-        if self.current_stroke.tool == TOOL_HIGHLIGHTER then
-            self:drawHighlighterSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
+    else
+        local p1 = points[n - 1]
+        local x1, y1 = p1.x, p1.y
+        if is_highlighter then
+            self:drawLiveHighlighter(stroke, x1, y1, x, y)
         else
-            self:drawLineSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
+            self:drawLineSegment(Screen.bb, x1, y1, x, y, width, color)
         end
         -- Calculate bounding box of the segment
-        dirty_x = math.min(p1.x, p2.x) - half_w
-        dirty_y = math.min(p1.y, p2.y) - half_w
-        dirty_w = math.abs(p2.x - p1.x) + width + 4
-        dirty_h = math.abs(p2.y - p1.y) + width + 4
+        dirty_x = (x1 < x and x1 or x) - half_w
+        dirty_y = (y1 < y and y1 or y) - half_w
+        dirty_w = (x > x1 and x - x1 or x1 - x) + width + 4
+        dirty_h = (y > y1 and y - y1 or y1 - y) + width + 4
     end
 
     -- Accumulate dirty region for batch refresh
-    if dirty_x then
-        if self.dirty_region then
-            -- Expand existing dirty region
-            local r = self.dirty_region
-            local new_x = math.min(r.x, dirty_x)
-            local new_y = math.min(r.y, dirty_y)
-            local new_x2 = math.max(r.x + r.w, dirty_x + dirty_w)
-            local new_y2 = math.max(r.y + r.h, dirty_y + dirty_h)
-            self.dirty_region = { x = new_x, y = new_y, w = new_x2 - new_x, h = new_y2 - new_y }
-        else
-            self.dirty_region = { x = dirty_x, y = dirty_y, w = dirty_w, h = dirty_h }
-        end
+    local r = self.dirty_region
+    if r then
+        -- Expand existing dirty region in place
+        local x2 = r.x + r.w
+        local y2 = r.y + r.h
+        local nx2 = dirty_x + dirty_w
+        local ny2 = dirty_y + dirty_h
+        if dirty_x < r.x then r.x = dirty_x end
+        if dirty_y < r.y then r.y = dirty_y end
+        r.w = (nx2 > x2 and nx2 or x2) - r.x
+        r.h = (ny2 > y2 and ny2 or y2) - r.y
+    else
+        self.dirty_region = { x = dirty_x, y = dirty_y, w = dirty_w, h = dirty_h }
     end
 
     -- Periodic refresh of dirty region only
     local now = time.now()
     if time.to_ms(now - self.last_refresh_time) >= self.refresh_interval_ms then
         self.last_refresh_time = now
-        if self.dirty_region then
-            local r = self.dirty_region
+        r = self.dirty_region
+        if r then
             -- Clamp to screen bounds
             local rx = math.max(0, math.floor(r.x))
             local ry = math.max(0, math.floor(r.y))
@@ -4306,6 +4323,34 @@ function Pencil:loadStrokes()
     end
 end
 
+-- Sidecar form of stroke.page_points: a packed string, false for a stroke
+-- drawn while reflowed (never to be mapped, see recordPagePoints), or nil.
+-- page_points never change once recorded, so the packed string is kept on
+-- the stroke (_pp_packed) rather than rebuilt on every save.
+local function packPagePoints(stroke)
+    local points = stroke.page_points
+    if points == false then return false end
+    if not (points and #points > 0) then return nil end
+    stroke._pp_packed = stroke._pp_packed or PencilGeometry.packPoints(points)
+    return stroke._pp_packed
+end
+
+local function unpackPagePoints(pp)
+    if pp == false then return false end
+    if type(pp) == "string" and pp ~= "" then return PencilGeometry.unpackPoints(pp) end
+    return nil
+end
+
+local function packStrokePoints(stroke)
+    local points = stroke.points
+    local n = points and #points or 0
+    if stroke._p_packed == nil or stroke._p_n ~= n then
+        stroke._p_packed = PencilGeometry.packPoints(points)
+        stroke._p_n = n
+    end
+    return stroke._p_packed
+end
+
 -- Convert stroke for saving (remove non-serializable values)
 function Pencil:strokeToSaveable(stroke)
     return {
@@ -4316,8 +4361,19 @@ function Pencil:strokeToSaveable(stroke)
         datetime = stroke.datetime,
         -- v4: points packed as a single "x y x y ..." string instead of an
         -- array of {x=,y=} tables, so the serializer doesn't walk every point.
-        p = PencilGeometry.packPoints(stroke.points),
+        -- Packed once per stroke (points never change after it is committed;
+        -- the count check covers a stroke saved while still being drawn):
+        -- repacking every point of every stroke on each debounced save was
+        -- most of the save's cost.
+        p = packStrokePoints(stroke),
         color_name = stroke.color_name,  -- Save color name for persistence
+        -- PDF export: points in native page coordinates (packed like `p`) and
+        -- the zoom they were drawn at, so embedding doesn't depend on the
+        -- page on screen at close. `embedded` is only set once the ink has
+        -- actually been written to the file (never while merely staged).
+        pp = packPagePoints(stroke),
+        pz = stroke.page_zoom,
+        embedded = stroke.embedded,
     }
 end
 
@@ -4356,6 +4412,10 @@ function Pencil:strokeFromSaved(saved)
         alpha = saved.alpha or tool_settings.alpha,
         datetime = saved.datetime,
         points = points,
+        page_points = unpackPagePoints(saved.pp),
+        _pp_packed = type(saved.pp) == "string" and saved.pp ~= "" and saved.pp or nil,
+        page_zoom = saved.pz,
+        embedded = saved.embedded,
     }
 end
 

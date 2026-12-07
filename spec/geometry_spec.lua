@@ -371,3 +371,73 @@ describe("Geometry", function()
     end)
 
 end)
+
+describe("Geometry caches and parsing (performance paths)", function()
+    local function stroke_of(...)
+        local pts = {}
+        local a = { ... }
+        for i = 1, #a, 2 do pts[#pts + 1] = { x = a[i], y = a[i + 1] } end
+        return { points = pts }
+    end
+
+    describe("stroke bounds cache", function()
+        it("is refreshed when points are appended while drawing", function()
+            local s = stroke_of(10, 10, 20, 20)
+            assert.same({ x0 = 10, y0 = 10, x1 = 20, y1 = 20 }, Geometry.computeStrokeBbox(s))
+            table.insert(s.points, { x = 50, y = -5 })
+            assert.same({ x0 = 10, y0 = -5, x1 = 50, y1 = 20 }, Geometry.computeStrokeBbox(s))
+            -- and the eraser sees the new point
+            assert.is_true(Geometry.isPointNearStroke(50, -5, s, 1))
+        end)
+
+        it("hands out copies, so callers can keep and change the result", function()
+            local s = stroke_of(0, 0, 10, 10)
+            local b = Geometry.computeStrokeBbox(s)
+            b.x1 = 999
+            assert.equals(10, Geometry.computeStrokeBbox(s).x1)
+        end)
+
+        it("rejects far points but keeps the exact threshold edge", function()
+            local s = stroke_of(100, 100, 200, 100)
+            assert.is_false(Geometry.isPointNearStroke(100, 131, s, 30))  -- just outside
+            assert.is_true(Geometry.isPointNearStroke(100, 130, s, 30))   -- exactly on the edge
+            assert.is_true(Geometry.isPointNearStroke(230, 100, s, 30))
+            assert.is_false(Geometry.isPointNearStroke(231, 100, s, 30))
+            -- inside the box but away from every point still isn't a hit
+            assert.is_false(Geometry.isPointNearStroke(150, 120, s, 10))
+        end)
+    end)
+
+    describe("unpackPoints", function()
+        local function flat(points)
+            local out = {}
+            for _, p in ipairs(points) do out[#out + 1] = p.x; out[#out + 1] = p.y end
+            return out
+        end
+
+        it("round-trips ints, negatives and decimals", function()
+            local pts = { { x = 1, y = -2 }, { x = 3.5, y = -4.25 }, { x = 0, y = 1234567 }, { x = -0.125, y = 8 } }
+            assert.same(flat(pts), flat(Geometry.unpackPoints(Geometry.packPoints(pts))))
+        end)
+
+        it("accepts any whitespace and ignores a trailing odd value", function()
+            assert.same({ 1, 2, 3, 4 }, flat(Geometry.unpackPoints("1\t2\n 3   4 5")))
+        end)
+
+        it("skips an unreadable pair but keeps the others aligned", function()
+            assert.same({ 1, 2, 5, 6 }, flat(Geometry.unpackPoints("1 2 x 4 5 6")))
+        end)
+
+        it("reads numbers too long for the integer fast path", function()
+            local pts = Geometry.unpackPoints("123456789012345678 1 2 3")
+            assert.equals(2, #pts)
+            assert.equals(123456789012345678, pts[1].x)
+        end)
+
+        it("returns an empty list for nil, empty and bare signs", function()
+            assert.same({}, Geometry.unpackPoints(nil))
+            assert.same({}, Geometry.unpackPoints(""))
+            assert.same({}, Geometry.unpackPoints("- -"))
+        end)
+    end)
+end)
