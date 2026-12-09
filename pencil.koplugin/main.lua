@@ -237,6 +237,7 @@ function Pencil:init()
 
     self.ui.menu:registerToMainMenu(self)
     self.strokes = {}
+    self._layout_epoch = 0  -- see invalidateLayoutCache
     self.page_strokes = {}  -- Index: page -> array of stroke indices
     self.annotation_groups = {}  -- Annotation groups for bookmark integration
     self.strokes_loaded = false  -- Set true after successful loadStrokes
@@ -825,42 +826,55 @@ function Pencil:startRawStroke(tool)
     logger.dbg("Pencil: raw stroke started")
 end
 
--- Add a point from raw input and draw it
-function Pencil:addRawPoint(x, y)
-    if not self.current_stroke then return end
-
-    local point = { x = x, y = y }
-    table.insert(self.current_stroke.points, point)
-
-    local n = #self.current_stroke.points
-
-    local width = self.current_stroke.width
-    local color = self:getLiveStrokeColor(self.current_stroke)
-    local half_w = math.floor(width / 2) + 2
-
-    -- Reinvert color in night mode (if it's not black or gray)
+-- Colour a live (not yet committed) stroke is drawn in on the framebuffer:
+-- the black preview, or the stroke colour re-inverted for night mode. It can't
+-- change during a stroke, so it's worked out once and kept on the stroke
+-- (color:invert() allocates a new colour object, which used to happen on every
+-- pen sample).
+function Pencil:getLiveDrawColor(stroke)
+    local color = stroke._live_color
+    if color then return color end
+    color = self:getLiveStrokeColor(stroke)
     local using_black_preview =
         self.live_black_preview
-        and self.current_stroke.tool == TOOL_PEN
-        and self.current_stroke.color_name
-        and self.current_stroke.color_name ~= "Black"
-
+        and stroke.tool == TOOL_PEN
+        and stroke.color_name
+        and stroke.color_name ~= "Black"
     if using_black_preview then
         color = Screen.night_mode
             and Blitbuffer.COLOR_WHITE
             or Blitbuffer.COLOR_BLACK
     elseif Screen.night_mode
-        and self.current_stroke.color_name ~= "Black"
-        and self.current_stroke.color_name ~= "Gray" then
+        and stroke.color_name ~= "Black"
+        and stroke.color_name ~= "Gray" then
         color = color:invert()
     end
+    stroke._live_color = color
+    return color
+end
+
+-- Add a point from raw input and draw it. This runs for every pen sample
+-- (hundreds a second), so it allocates as little as it can: the point itself
+-- and nothing else (the dirty region is a table kept and updated in place).
+function Pencil:addRawPoint(x, y)
+    local stroke = self.current_stroke
+    if not stroke then return end
+
+    local points = stroke.points
+    local n = #points + 1
+    points[n] = { x = x, y = y }
+
+    local width = stroke.width
+    local color = self:getLiveDrawColor(stroke)
+    local half_w = math.floor(width / 2) + 2
+    local is_highlighter = stroke.tool == TOOL_HIGHLIGHTER
 
     -- Draw to framebuffer and track dirty region
     local dirty_x, dirty_y, dirty_w, dirty_h
     if n == 1 then
         -- Draw first point same size as line segments for consistency
-        if self.current_stroke.tool == TOOL_HIGHLIGHTER then
-            self:drawLiveHighlighter(self.current_stroke, x, y, x, y)
+        if is_highlighter then
+            self:drawLiveHighlighter(stroke, x, y, x, y)
         else
             local half_w_draw = math.floor(width / 2)
             Screen.bb:paintRectRGB32(x - half_w_draw, y - half_w_draw, width, width, color)
@@ -870,42 +884,43 @@ function Pencil:addRawPoint(x, y)
         dirty_y = y - half_w
         dirty_w = width + 4
         dirty_h = width + 4
-    elseif n >= 2 then
-        local p1 = self.current_stroke.points[n - 1]
-        local p2 = self.current_stroke.points[n]
-        if self.current_stroke.tool == TOOL_HIGHLIGHTER then
-            self:drawLiveHighlighter(self.current_stroke, p1.x, p1.y, p2.x, p2.y)
+    else
+        local p1 = points[n - 1]
+        local x1, y1 = p1.x, p1.y
+        if is_highlighter then
+            self:drawLiveHighlighter(stroke, x1, y1, x, y)
         else
-            self:drawLineSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
+            self:drawLineSegment(Screen.bb, x1, y1, x, y, width, color)
         end
         -- Calculate bounding box of the segment
-        dirty_x = math.min(p1.x, p2.x) - half_w
-        dirty_y = math.min(p1.y, p2.y) - half_w
-        dirty_w = math.abs(p2.x - p1.x) + width + 4
-        dirty_h = math.abs(p2.y - p1.y) + width + 4
+        dirty_x = (x1 < x and x1 or x) - half_w
+        dirty_y = (y1 < y and y1 or y) - half_w
+        dirty_w = (x > x1 and x - x1 or x1 - x) + width + 4
+        dirty_h = (y > y1 and y - y1 or y1 - y) + width + 4
     end
 
     -- Accumulate dirty region for batch refresh
-    if dirty_x then
-        if self.dirty_region then
-            -- Expand existing dirty region
-            local r = self.dirty_region
-            local new_x = math.min(r.x, dirty_x)
-            local new_y = math.min(r.y, dirty_y)
-            local new_x2 = math.max(r.x + r.w, dirty_x + dirty_w)
-            local new_y2 = math.max(r.y + r.h, dirty_y + dirty_h)
-            self.dirty_region = { x = new_x, y = new_y, w = new_x2 - new_x, h = new_y2 - new_y }
-        else
-            self.dirty_region = { x = dirty_x, y = dirty_y, w = dirty_w, h = dirty_h }
-        end
+    local r = self.dirty_region
+    if r then
+        -- Expand existing dirty region in place
+        local x2 = r.x + r.w
+        local y2 = r.y + r.h
+        local nx2 = dirty_x + dirty_w
+        local ny2 = dirty_y + dirty_h
+        if dirty_x < r.x then r.x = dirty_x end
+        if dirty_y < r.y then r.y = dirty_y end
+        r.w = (nx2 > x2 and nx2 or x2) - r.x
+        r.h = (ny2 > y2 and ny2 or y2) - r.y
+    else
+        self.dirty_region = { x = dirty_x, y = dirty_y, w = dirty_w, h = dirty_h }
     end
 
     -- Periodic refresh of dirty region only
     local now = time.now()
     if time.to_ms(now - self.last_refresh_time) >= self.refresh_interval_ms then
         self.last_refresh_time = now
-        if self.dirty_region then
-            local r = self.dirty_region
+        r = self.dirty_region
+        if r then
             -- Clamp to screen bounds
             local rx = math.max(0, math.floor(r.x))
             local ry = math.max(0, math.floor(r.y))
@@ -913,8 +928,8 @@ function Pencil:addRawPoint(x, y)
             local rh = math.min(Screen:getHeight() - ry, math.ceil(r.h))
             -- Use UI refresh mode for proper color rendering on color e-ink
             if self.live_black_preview
-                and self.current_stroke.tool == TOOL_PEN
-                and self.current_stroke.color_name ~= "Black" then
+                and stroke.tool == TOOL_PEN
+                and stroke.color_name ~= "Black" then
                 Screen:refreshFast(rx, ry, rw, rh)
             else
                 Screen:refreshUI(rx, ry, rw, rh)
@@ -1547,6 +1562,7 @@ function Pencil:loadSettings()
     end
     -- Live rendering options
     self.live_black_preview = settings.live_black_preview or false
+    self.ink_layer_cache = settings.ink_layer_cache or false
 end
 
 -- Save plugin settings
@@ -1572,6 +1588,7 @@ function Pencil:saveSettings()
         highlighter_width = self.tool_settings[TOOL_HIGHLIGHTER].width,
         eraser_width = self.tool_settings[TOOL_ERASER].width,
         live_black_preview = self.live_black_preview,
+        ink_layer_cache = self.ink_layer_cache,
     })
 end
 
@@ -1970,6 +1987,38 @@ function Pencil:addToMainMenu(menu_items)
                             })
                         end,
                     },
+                    {
+                        text = _("Live black preview"),
+                        help_text = _("Draw colored pen strokes in black while writing for faster visual feedback on color e-ink devices. The final delayed refresh redraws them using the selected color."),
+                        checked_func = function()
+                            return self.live_black_preview
+                        end,
+                        callback = function()
+                            self.live_black_preview = not self.live_black_preview
+                            self:saveSettings()
+
+                            UIManager:show(InfoMessage:new{
+                                               text = self.live_black_preview
+                                                   and _("Live black preview enabled.")
+                                                   or _("Live black preview disabled."),
+                                               timeout = 2,
+                            })
+                        end,
+                    },
+                    {
+                        text = _("Cache ink layer (experimental)"),
+                        help_text = _("Draw saved pen ink from a cached layer instead of re-drawing every stroke on each repaint. Makes menus, toasts and erasing much faster on pages with a lot of ink. Uses some memory (a screen-sized buffer). Highlighter ink is drawn over the pen ink. If the device can't do it, Pencil falls back to the normal drawing by itself."),
+                        checked_func = function()
+                            return self.ink_layer_cache
+                        end,
+                        callback = function()
+                            self.ink_layer_cache = not self.ink_layer_cache
+                            self:releaseInkLayer()
+                            self._ink_layer_ok = nil  -- check again with the new setting
+                            self:saveSettings()
+                            UIManager:setDirty(self.view, "ui")
+                        end,
+                    },
                 },
                 separator = true,
             },
@@ -2011,23 +2060,7 @@ function Pencil:addToMainMenu(menu_items)
                             self:editAllRecognizedText()
                         end,
                     },
-                        text = _("Live black preview"),
-                        help_text = _("Draw colored pen strokes in black while writing for faster visual feedback on color e-ink devices. The final delayed refresh redraws them using the selected color."),
-                        checked_func = function()
-                            return self.live_black_preview
-                        end,
-                        callback = function()
-                            self.live_black_preview = not self.live_black_preview
-                            self:saveSettings()
-
-                            UIManager:show(InfoMessage:new{
-                                               text = self.live_black_preview
-                                                   and _("Live black preview enabled.")
-                                                   or _("Live black preview disabled."),
-                                               timeout = 2,
-                            })
-                        end,
-                    },
+                },
                 separator = true,
             },
             {
@@ -3929,15 +3962,39 @@ end
 -- with rotation / font / spacing changes, so re-derive from the saved
 -- XPointer if we have one. Falls back to the original page number when no
 -- XPointer was stored (older groups created before this code shipped).
-function Pencil:getGroupCurrentPage(group)
+--
+-- Resolving an XPointer is a call into the document engine, and paintTo asks
+-- for every group on every repaint (toasts, menus, every eraser hit...), so
+-- the answers are kept until the layout can have changed: a position or page
+-- update, a rotation, or a different page count (see invalidateLayoutCache).
+-- `rot` is the screen rotation if the caller already has it.
+function Pencil:getGroupCurrentPage(group, rot)
     if not group then return nil end
-    if self.ui.rolling and group.xpointer
-            and self.ui.document and self.ui.document.getPageFromXPointer then
-        local ok, pn = pcall(self.ui.document.getPageFromXPointer,
-            self.ui.document, group.xpointer)
-        if ok and pn then return pn end
+    local xp = group.xpointer
+    local doc = self.ui.document
+    if self.ui.rolling and xp and doc and doc.getPageFromXPointer then
+        rot = rot or Screen:getRotationMode()
+        local total = doc.info and doc.info.number_of_pages
+        local cache = self._group_page_cache
+        if not cache or cache.epoch ~= self._layout_epoch
+                or cache.rot ~= rot or cache.total ~= total then
+            cache = { epoch = self._layout_epoch, rot = rot, total = total, page = {}, xp = {} }
+            self._group_page_cache = cache
+        end
+        if cache.xp[group] ~= xp then
+            local ok, pn = pcall(doc.getPageFromXPointer, doc, xp)
+            cache.page[group] = (ok and pn) or false
+            cache.xp[group] = xp
+        end
+        return cache.page[group] or group.page
     end
     return group.page
+end
+
+-- The layout may have changed (re-pagination, scrolling, page turn): forget
+-- the cached group pages and let the XPointer upgrade run again.
+function Pencil:invalidateLayoutCache()
+    self._layout_epoch = (self._layout_epoch or 0) + 1
 end
 
 -- Lazily store / upgrade an XPointer for rolling-doc groups on the current
@@ -3958,12 +4015,22 @@ function Pencil:backfillGroupXPointers()
     local cur_page = self:getCurrentPage()
     local cur_rot = Screen:getRotationMode()
     local cur_xp_top = nil
+    -- Asking the engine for a precise XPointer is a call per group, and one
+    -- that can come back empty again and again; it's tried once per layout.
+    local tried = self._xp_tried
+    if not tried then
+        tried = setmetatable({}, { __mode = "k" })
+        self._xp_tried = tried
+    end
+    local epoch = self._layout_epoch or 0
     for _, group in ipairs(self.annotation_groups or {}) do
         if group.page == cur_page then
             local upgraded = false
             if not group.xpointer_v2 and group.bbox
+                    and tried[group] ~= epoch
                     and (group.image_rotation == nil
                             or group.image_rotation == cur_rot) then
+                tried[group] = epoch
                 local precise = self:getXPointerAtBboxCenter(group.bbox)
                 if precise then
                     group.xpointer = precise
@@ -3987,7 +4054,9 @@ end
 -- Called after a stroke is finalized and inserted into self.strokes.
 -- @param stroke_idx number  index of the stroke in self.strokes
 -- @param skip_bookmark boolean  if true, skip bookmark sync (used during bootstrap)
-function Pencil:assignStrokeToGroup(stroke_idx, skip_bookmark)
+-- @param no_xpointer boolean  if true, don't resolve a new group's XPointer
+--   (rebuildAnnotationGroups does it only for groups it can't carry over)
+function Pencil:assignStrokeToGroup(stroke_idx, skip_bookmark, no_xpointer)
     local stroke = self.strokes[stroke_idx]
     if not stroke then return end
 
@@ -4052,7 +4121,7 @@ function Pencil:assignStrokeToGroup(stroke_idx, skip_bookmark)
         -- process strokes from every page; for off-current-page strokes
         -- we skip the xpointer and let getGroupCurrentPage fall back to
         -- the saved group.page number. Backfill upgrades them later.
-        if stroke.page == self:getCurrentPage() then
+        if not no_xpointer and stroke.page == self:getCurrentPage() then
             local annot_xp = self:getXPointerAtBboxCenter(bbox)
             if annot_xp then
                 group.xpointer = annot_xp
@@ -4065,6 +4134,41 @@ function Pencil:assignStrokeToGroup(stroke_idx, skip_bookmark)
             self:scheduleGroupImageCapture(group)
         end
     end
+    -- Remember which group the stroke is in (in memory only): a later rebuild
+    -- uses it to carry the group's id, image, bookmark and text over.
+    stroke._gid = (best_group or self.annotation_groups[#self.annotation_groups]).id
+end
+
+-- Tag each stroke of `group` with the group's id (see assignStrokeToGroup).
+function Pencil:tagGroupStrokes(group)
+    for _, idx in ipairs(group.stroke_indices or {}) do
+        local stroke = self.strokes[idx]
+        if stroke then stroke._gid = group.id end
+    end
+end
+
+-- Give a group that has no text of its own the most recent transcription its
+-- strokes still carry. setAnnotationGroupText stores the text on the strokes
+-- too, precisely so it survives groups being rebuilt (erase, undo).
+function Pencil:restoreGroupText(group)
+    if group.transcription then return end
+    local best
+    for _, idx in ipairs(group.stroke_indices or {}) do
+        local stroke = self.strokes[idx]
+        if stroke and stroke.transcription and stroke.transcription ~= ""
+                and (not best or (stroke.transcription_datetime or 0) >= (best.transcription_datetime or 0)) then
+            best = stroke
+        end
+    end
+    if not best then return end
+    group.transcription = best.transcription
+    group.transcription_language = best.transcription_language
+    group.transcription_datetime = best.transcription_datetime
+    group.transcription_engine = best.transcription_engine
+    for _, idx in ipairs(group.stroke_indices) do
+        local stroke = self.strokes[idx]
+        if stroke and stroke.transcription then stroke.transcription_group_id = group.id end
+    end
 end
 
 -- Mark a group as needing a bookmark sync on the next deferred-work flush.
@@ -4075,22 +4179,45 @@ function Pencil:markGroupDirty(group)
     self.dirty_groups[group.id] = group
 end
 
--- Rebuild all annotation groups from scratch by re-running the grouping algorithm
--- on all existing strokes sorted by datetime. Called after erase/undo operations.
+-- The group of `old_by_id` that most of `group`'s strokes were in before a
+-- rebuild, if it hasn't been claimed by another new group yet.
+local function priorGroupFor(self, group, old_by_id, claimed)
+    local counts, best, best_n = {}, nil, 0
+    for _, idx in ipairs(group.stroke_indices) do
+        local stroke = self.strokes[idx]
+        local gid = stroke and stroke._gid
+        local old = gid and old_by_id[gid]
+        if old and not claimed[old] then
+            local n = (counts[gid] or 0) + 1
+            counts[gid] = n
+            if n > best_n then best, best_n = old, n end
+        end
+    end
+    return best
+end
+
+local function sameBbox(a, b)
+    return a and b and a.x0 == b.x0 and a.y0 == b.y0 and a.x1 == b.x1 and a.y1 == b.y1
+end
+
+-- Rebuild all annotation groups by re-running the grouping algorithm on all
+-- existing strokes sorted by datetime. Called after erase/undo operations.
+--
+-- A rebuild used to throw every group away: all bookmarks removed, all ids
+-- regenerated (so every captured JPEG became an orphan), every group queued
+-- for a new capture and bookmark, and the recognized text lost with the old
+-- group objects. One erased stroke thus cost a screenshot + JPEG encode per
+-- group in the book, a moment later, on the main thread. Now a group whose
+-- strokes are unchanged is carried over as it was (same object: id, image,
+-- bookmark, text); one that lost or regained strokes keeps its id and text
+-- and only has its own image and bookmark refreshed; only groups that really
+-- are new are treated as new.
 function Pencil:rebuildAnnotationGroups()
     local ok, err = pcall(function()
-        -- Remove all existing bookmarks for pencil groups, and cancel any
-        -- pending image captures (group ids will change).
+        local old_by_id = {}
         for _, group in ipairs(self.annotation_groups) do
-            self:removeGroupBookmark(group)
-            self:cancelGroupImageCapture(group.id)
+            old_by_id[group.id] = group
         end
-
-        -- Drop bookmarks still queued for the old groups. Without this, ink
-        -- erased before its queued bookmark was added left a bookmark (and the
-        -- page's folded corner) behind. Regrouping below re-queues every group
-        -- that still has ink.
-        self.dirty_groups = nil
 
         self.annotation_groups = {}
 
@@ -4101,17 +4228,75 @@ function Pencil:rebuildAnnotationGroups()
         end
         table.sort(sorted, function(a, b) return a.dt < b.dt end)
 
-        -- Re-assign each stroke
+        -- Regroup silently: bookmarks, captures and XPointers are settled
+        -- below, once we know which groups are new.
         for _, entry in ipairs(sorted) do
-            self:assignStrokeToGroup(entry.idx)
+            self:assignStrokeToGroup(entry.idx, true, true)
         end
+
+        local claimed = {}
+        local refresh_images = false
+        for i, group in ipairs(self.annotation_groups) do
+            local prior = priorGroupFor(self, group, old_by_id, claimed)
+            if prior then
+                claimed[prior] = true
+                local unchanged = #prior.stroke_indices == #group.stroke_indices
+                    and sameBbox(prior.bbox, group.bbox)
+                prior.stroke_indices = group.stroke_indices
+                prior.bbox = group.bbox
+                prior.page = group.page
+                prior.datetime = group.datetime
+                prior.datetime_last = group.datetime_last
+                prior.tool = group.tool
+                self.annotation_groups[i] = prior
+                self:tagGroupStrokes(prior)
+                if not unchanged then
+                    -- Its ink changed: the captured image and bookmark are stale.
+                    self:cancelGroupImageCapture(prior.id)
+                    self:removeGroupImage(prior)
+                    self:markGroupDirty(prior)
+                    self:scheduleGroupImageCapture(prior)
+                    refresh_images = true
+                end
+            else
+                -- A genuinely new group (new ink, or ink brought back by undo).
+                self:tagGroupStrokes(group)
+                self:restoreGroupText(group)
+                if group.page == self:getCurrentPage() then
+                    local annot_xp = self:getXPointerAtBboxCenter(group.bbox)
+                    if annot_xp then
+                        group.xpointer = annot_xp
+                        group.xpointer_v2 = true
+                    end
+                end
+                self:markGroupDirty(group)
+                self:scheduleGroupImageCapture(group)
+            end
+        end
+
+        -- Groups with no ink left: drop their bookmark and pending capture.
+        -- (Queued bookmark syncs for them are discarded too.)
+        local dropped = false
+        for id, old in pairs(old_by_id) do
+            if not claimed[old] then
+                dropped = true
+                self:removeGroupBookmark(old)
+                self:cancelGroupImageCapture(id)
+                if self.dirty_groups then self.dirty_groups[id] = nil end
+            end
+        end
+        self._groups_dropped_in_rebuild = dropped or refresh_images
     end)
     if not ok then
         logger.warn("Pencil: rebuildAnnotationGroups failed:", err)
         self.annotation_groups = self.annotation_groups or {}
     end
-    -- Any JPEGs whose stem no longer matches a current group.id are now stale.
-    self:purgeOrphanImages()
+    -- JPEGs of dropped groups are now orphans (scanning the folder costs disk
+    -- I/O, so only when something was dropped).
+    if self._groups_dropped_in_rebuild then
+        self._groups_dropped_in_rebuild = nil
+        self:purgeOrphanImages()
+    end
 end
 
 -- Get page number for bookmark display (always numeric).
@@ -6238,6 +6423,152 @@ function Pencil:renderStroke(bb, stroke)
     end
 end
 
+-- Ink layer cache ----------------------------------------------------------
+--
+-- paintTo used to re-draw every saved stroke on every repaint: one blitbuffer
+-- call per ~1-3 px of ink (tens of thousands of calls on an inked page), for a
+-- toast, a menu closing, or every eraser hit. With the cache on, the page's pen
+-- ink is drawn once into an off-screen buffer with an alpha channel, and each
+-- repaint is a single alpha blit of it. The layer is redrawn only when what it
+-- shows changes (see inkLayerKey).
+
+-- An alpha-capable buffer the size of the screen (or w x h), cleared to
+-- transparent: RGB32 on colour screens, gray+alpha otherwise.
+function Pencil:newInkLayerBuffer(w, h)
+    local color = Screen.bb.isRGB and Screen.bb:isRGB()
+    local layer = Blitbuffer.new(w, h, color and Blitbuffer.TYPE_BBRGB32 or Blitbuffer.TYPE_BB8A)
+    layer:fill(color and Blitbuffer.ColorRGB32(0, 0, 0, 0) or Blitbuffer.Color8A(0, 0))
+    return layer
+end
+
+function Pencil:releaseInkLayer()
+    local layer = rawget(self, "_ink_layer")
+    self._ink_layer = nil
+    if layer and layer.bb and layer.bb.free then layer.bb:free() end
+end
+
+-- Checked once per session on a 4x4 buffer, the way the layer is really used:
+-- draw an opaque dot into a transparent layer, alpha-blit it onto white, and
+-- look at the pixels. Anything unexpected (an unsupported buffer type, an
+-- API difference) switches the cache off for the session, so the worst case
+-- is the plain drawing path, never missing or black ink.
+function Pencil:inkLayerSupported()
+    local ok = rawget(self, "_ink_layer_ok")
+    if ok ~= nil then return ok end
+    local passed, result = pcall(function()
+        local layer = self:newInkLayerBuffer(4, 4)
+        local dst = Blitbuffer.new(4, 4, Screen.bb:getType())
+        dst:fill(Blitbuffer.COLOR_WHITE)
+        layer:paintRectRGB32(1, 1, 2, 2, Blitbuffer.COLOR_BLACK)
+        dst:alphablitFrom(layer, 0, 0, 0, 0, 4, 4)
+        local inside = dst:getPixel(1, 1):getColor8().a
+        local outside = dst:getPixel(0, 0):getColor8().a
+        layer:free()
+        dst:free()
+        return inside < 0x40 and outside > 0xC0
+    end)
+    ok = passed and result == true
+    if not ok then
+        logger.warn("Pencil: ink layer cache not usable here, drawing strokes directly:", result)
+    end
+    self._ink_layer_ok = ok
+    return ok
+end
+
+local INK_KEY_MOD = 2147483629
+
+-- What the layer would show, as a table of the things that change it. The
+-- strokes are folded into a number (id and point count of each, in order), so
+-- adding, erasing, undoing or embedding ink into the PDF all show up without
+-- every place that does so having to remember to invalidate anything.
+function Pencil:inkLayerKey(page, pens, rot, w, h)
+    local sig = 0
+    local seq = rawget(self, "_stroke_rid_seq") or 0
+    for i = 1, #pens do
+        local stroke = pens[i]
+        local rid = stroke._rid
+        if not rid then
+            seq = seq + 1
+            rid = seq
+            stroke._rid = rid
+        end
+        sig = (sig * 31 + rid * 7 + #stroke.points) % INK_KEY_MOD
+    end
+    self._stroke_rid_seq = seq
+    return { page = page, rot = rot, night = Screen.night_mode and true or false,
+             w = w, h = h, n = #pens, sig = sig }
+end
+
+local function sameInkKey(a, b)
+    return a and b and a.page == b.page and a.rot == b.rot and a.night == b.night
+        and a.w == b.w and a.h == b.h and a.n == b.n and a.sig == b.sig
+end
+
+-- Paint the saved ink of `page` from the cached layer: pen strokes in one
+-- blit, then highlighter strokes (their blend needs the page underneath, so
+-- they can't live in the layer). Returns false, having drawn nothing, when
+-- the layer can't be used, and paintTo then draws the strokes one by one.
+function Pencil:paintInkLayered(bb, page, indices, stale_indices, rot)
+    if not self:inkLayerSupported() then return false end
+    local w, h = Screen:getWidth(), Screen:getHeight()
+
+    local pens, others = {}, {}
+    for _, idx in ipairs(indices) do
+        if not (stale_indices and stale_indices[idx]) then
+            local stroke = self.strokes[idx]
+            if stroke and not (stroke.embedded or stroke.staged) then
+                -- Same lazy page-coordinate capture as the direct path.
+                if stroke.page_points == nil and not stroke._page_points_tried
+                        and not self:isReflowed() then
+                    stroke._page_points_tried = true
+                    self:capturePagePoints(stroke)
+                end
+                if stroke.points and #stroke.points >= 1 then
+                    if (stroke.tool or TOOL_PEN) == TOOL_HIGHLIGHTER then
+                        others[#others + 1] = stroke
+                    else
+                        pens[#pens + 1] = stroke
+                    end
+                end
+            end
+        end
+    end
+
+    if #pens > 0 then
+        local key = self:inkLayerKey(page, pens, rot, w, h)
+        local layer = rawget(self, "_ink_layer")
+        if not layer or not sameInkKey(layer.key, key) then
+            local ok, err = pcall(function()
+                if layer and layer.key and (layer.key.w ~= w or layer.key.h ~= h) then
+                    self:releaseInkLayer()
+                    layer = nil
+                end
+                local lbb
+                if layer then
+                    lbb = layer.bb
+                    lbb:fill(Screen.bb.isRGB and Screen.bb:isRGB()
+                        and Blitbuffer.ColorRGB32(0, 0, 0, 0) or Blitbuffer.Color8A(0, 0))
+                else
+                    lbb = self:newInkLayerBuffer(w, h)
+                    layer = { bb = lbb }
+                    self._ink_layer = layer
+                end
+                for i = 1, #pens do self:renderStroke(lbb, pens[i]) end
+                layer.key = key
+            end)
+            if not ok then
+                logger.warn("Pencil: ink layer failed, drawing strokes directly:", err)
+                self:releaseInkLayer()
+                self._ink_layer_ok = false
+                return false
+            end
+        end
+        bb:alphablitFrom(layer.bb, 0, 0, 0, 0, w, h)
+    end
+    for i = 1, #others do self:renderStroke(bb, others[i]) end
+    return true
+end
+
 -- View module paintTo method - called by ReaderView during repaints.
 -- When the captureGroupImage routine asks ReaderView to repaint into our
 -- offscreen buffer, this method is invoked recursively as part of the view
@@ -6270,7 +6601,7 @@ function Pencil:paintTo(bb, x, y)
     local groups_with_image = 0
     local has_native_annotation = false
     for _, group in ipairs(self.annotation_groups) do
-        local gpage = self:getGroupCurrentPage(group)
+        local gpage = self:getGroupCurrentPage(group, current_rot)
         if gpage == page then
             groups_on_page = groups_on_page + 1
             if group.image_path then
@@ -6321,23 +6652,25 @@ function Pencil:paintTo(bb, x, y)
 
     -- Render saved strokes for current page (skipping stale ones).
     local indices = self.page_strokes[page] or {}
-    for _, idx in ipairs(indices) do
-        if not (stale_indices and stale_indices[idx]) then
-            local stroke = self.strokes[idx]
-            -- Skip strokes embedded (or staged) into the PDF: MuPDF renders the
-            -- baked-in ink annotation, so drawing our overlay copy too would
-            -- double it (and it wouldn't rotate correctly).
-            if stroke and not (stroke.embedded or stroke.staged) then
-                -- Strokes saved before page coordinates were recorded get
-                -- them now, under the same transform the overlay is drawn
-                -- with. Tried once per session so a stroke that can't be
-                -- mapped doesn't cost a transform on every repaint.
-                if stroke.page_points == nil and not stroke._page_points_tried
-                        and not self:isReflowed() then
-                    stroke._page_points_tried = true
-                    self:capturePagePoints(stroke)
+    if not (self.ink_layer_cache and self:paintInkLayered(bb, page, indices, stale_indices, current_rot)) then
+        for _, idx in ipairs(indices) do
+            if not (stale_indices and stale_indices[idx]) then
+                local stroke = self.strokes[idx]
+                -- Skip strokes embedded (or staged) into the PDF: MuPDF renders the
+                -- baked-in ink annotation, so drawing our overlay copy too would
+                -- double it (and it wouldn't rotate correctly).
+                if stroke and not (stroke.embedded or stroke.staged) then
+                    -- Strokes saved before page coordinates were recorded get
+                    -- them now, under the same transform the overlay is drawn
+                    -- with. Tried once per session so a stroke that can't be
+                    -- mapped doesn't cost a transform on every repaint.
+                    if stroke.page_points == nil and not stroke._page_points_tried
+                            and not self:isReflowed() then
+                        stroke._page_points_tried = true
+                        self:capturePagePoints(stroke)
+                    end
+                    self:renderStroke(bb, stroke)
                 end
-                self:renderStroke(bb, stroke)
             end
         end
     end
@@ -6507,6 +6840,9 @@ function Pencil:loadStrokes()
         -- Load annotation groups or bootstrap from v1 data
         if data.annotation_groups and #data.annotation_groups > 0 then
             self.annotation_groups = data.annotation_groups
+            for _, group in ipairs(self.annotation_groups) do
+                self:tagGroupStrokes(group)
+            end
             logger.info("Pencil: loaded", #self.annotation_groups, "annotation groups")
         else
             -- v1 data or no groups — bootstrap by running grouping on all strokes
@@ -6552,6 +6888,16 @@ local function unpackPagePoints(pp)
     return nil
 end
 
+local function packStrokePoints(stroke)
+    local points = stroke.points
+    local n = points and #points or 0
+    if stroke._p_packed == nil or stroke._p_n ~= n then
+        stroke._p_packed = PencilGeometry.packPoints(points)
+        stroke._p_n = n
+    end
+    return stroke._p_packed
+end
+
 -- Convert stroke for saving (remove non-serializable values)
 function Pencil:strokeToSaveable(stroke)
     return {
@@ -6562,13 +6908,12 @@ function Pencil:strokeToSaveable(stroke)
         datetime = stroke.datetime,
         -- v4: points packed as a single "x y x y ..." string instead of an
         -- array of {x=,y=} tables, so the serializer doesn't walk every point.
-        p = PencilGeometry.packPoints(stroke.points),
+        -- Packed once per stroke (points never change after it is committed;
+        -- the count check covers a stroke saved while still being drawn):
+        -- repacking every point of every stroke on each debounced save was
+        -- most of the save's cost.
+        p = packStrokePoints(stroke),
         color_name = stroke.color_name,  -- Save color name for persistence
-        transcription = stroke.transcription,
-        transcription_group_id = stroke.transcription_group_id,
-        transcription_language = stroke.transcription_language,
-        transcription_datetime = stroke.transcription_datetime,
-        transcription_engine = stroke.transcription_engine,
         -- PDF export: points in native page coordinates (packed like `p`) and
         -- the zoom they were drawn at, so embedding doesn't depend on the
         -- page on screen at close. `embedded` is only set once the ink has
@@ -6623,12 +6968,6 @@ function Pencil:strokeFromSaved(saved)
         color_name = saved.color_name,
         alpha = alpha,
         datetime = saved.datetime,
-        points = saved.points,
-        transcription = saved.transcription,
-        transcription_group_id = saved.transcription_group_id,
-        transcription_language = saved.transcription_language,
-        transcription_datetime = saved.transcription_datetime,
-        transcription_engine = saved.transcription_engine,
         points = points,
         page_points = unpackPagePoints(saved.pp),
         _pp_packed = type(saved.pp) == "string" and saved.pp ~= "" and saved.pp or nil,
@@ -6636,6 +6975,7 @@ function Pencil:strokeFromSaved(saved)
         embedded = saved.embedded,
         annot_id = saved.annot_id,
         embedded_text = saved.et,
+        -- v5: handwriting transcription of the stroke's annotation group.
         transcription = saved.transcription,
         transcription_group_id = saved.transcription_group_id,
         transcription_language = saved.transcription_language,
@@ -6690,8 +7030,7 @@ function Pencil:saveStrokes()
         saveable_strokes[i] = self:strokeToSaveable(stroke)
     end
 
-    -- Serialize and write. Version 5 keeps v4 packed points and adds optional
-    -- MyScript transcription metadata to strokes and annotation groups. Version 4
+    -- Serialize and write. Version 4 packs each stroke's points into a single
     -- "x y x y ..." string (field `p`) instead of an array of {x=,y=} tables,
     -- cutting serialize time + file size on heavily-annotated documents. v3 and
     -- earlier (points array) still load via strokeFromSaved's fallback.
@@ -6719,6 +7058,7 @@ end
 
 -- Handle document close
 function Pencil:onCloseDocument()
+    self:releaseInkLayer()
     logger.info("Pencil: onCloseDocument called, strokes count =", #self.strokes)
 
     -- Cancel any pending refresh
@@ -6836,6 +7176,7 @@ end
 -- Handle read settings (document opened) - backup in case onReaderReady not called
 function Pencil:onReadSettings(config)
     logger.dbg("Pencil: onReadSettings called")
+    self:invalidateLayoutCache()
     -- Only load if not already loaded
     if not self.strokes or #self.strokes == 0 then
         self:loadStrokes()
@@ -6848,6 +7189,7 @@ end
 
 -- Handle page changes (paging mode)
 function Pencil:onPageUpdate(pageno)
+    self:invalidateLayoutCache()
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
@@ -6879,6 +7221,7 @@ end
 
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
+    self:invalidateLayoutCache()
     -- Clear any in-progress stroke when position changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         self:cancelPendingSave()

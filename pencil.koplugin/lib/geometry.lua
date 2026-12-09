@@ -7,8 +7,36 @@ Pure functions for stroke geometry calculations.
 
 local Geometry = {}
 
+-- Cached bounds of a stroke's points, stored on the stroke itself (`_bb`,
+-- keyed by point count: points are only ever appended while the stroke is
+-- being drawn, then never change). The returned table is shared: callers must
+-- not modify it (computeStrokeBbox hands out a copy).
+local function strokeBounds(stroke)
+    local pts = stroke.points
+    local n = pts and #pts or 0
+    if n == 0 then return nil end
+    local bb = stroke._bb
+    if bb and stroke._bb_n == n then return bb end
+    local p = pts[1]
+    local x0, y0 = p.x, p.y
+    local x1, y1 = x0, y0
+    for i = 2, n do
+        p = pts[i]
+        local x, y = p.x, p.y
+        if x < x0 then x0 = x end
+        if y < y0 then y0 = y end
+        if x > x1 then x1 = x end
+        if y > y1 then y1 = y end
+    end
+    bb = { x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+    stroke._bb, stroke._bb_n = bb, n
+    return bb
+end
+
 --- Check if a point is near any point in a stroke.
--- Uses squared distance comparison to avoid sqrt for performance.
+-- Uses squared distance comparison to avoid sqrt for performance, and rejects
+-- on the stroke's cached bounds first: the eraser tests every stroke of the
+-- page on each pen sample, and nearly all of them are far away.
 -- @param px X coordinate of point to check
 -- @param py Y coordinate of point to check
 -- @param stroke Table with points array
@@ -20,9 +48,17 @@ function Geometry.isPointNearStroke(px, py, stroke, threshold)
     end
 
     threshold = threshold or 20
-    local threshold_sq = threshold * threshold
+    local b = strokeBounds(stroke)
+    if not b then return false end
+    if px < b.x0 - threshold or px > b.x1 + threshold
+        or py < b.y0 - threshold or py > b.y1 + threshold then
+        return false
+    end
 
-    for _, point in ipairs(stroke.points) do
+    local threshold_sq = threshold * threshold
+    local pts = stroke.points
+    for i = 1, #pts do
+        local point = pts[i]
         local dx = px - point.x
         local dy = py - point.y
         if dx * dx + dy * dy <= threshold_sq then
@@ -79,21 +115,54 @@ end
 
 --- Inverse of packPoints: parse "x y x y ..." back into a {x=,y=} array.
 -- Tolerates ints, floats and negatives. Returns {} for nil/empty input.
+-- Parses plain integers straight from the bytes (no substring per number,
+-- which was most of the load cost on big files) and falls back to tonumber()
+-- for anything else (decimals, exponents, very long digit runs). A pair with
+-- an unreadable number is skipped; alignment of the others is kept.
 -- @param str packed string from packPoints
 -- @return array of {x=, y=}
+local byte, tonumber_ = string.byte, tonumber
 function Geometry.unpackPoints(str)
     local points = {}
     if not str or str == "" then return points end
-    local nums, k = {}, 0
-    for tok in str:gmatch("%S+") do
-        k = k + 1
-        nums[k] = tonumber(tok)
-    end
-    local pi = 0
-    for i = 1, k - 1, 2 do
-        if nums[i] and nums[i + 1] then
-            pi = pi + 1
-            points[pi] = { x = nums[i], y = nums[i + 1] }
+    local n, len, i, k = 0, #str, 1, 0
+    local vx
+    while i <= len do
+        local c = byte(str, i)
+        if c <= 32 then
+            i = i + 1
+        else
+            local j, neg, int, simple = i, false, 0, true
+            if c == 45 then  -- "-"
+                neg = true
+                i = i + 1
+            end
+            while i <= len do
+                c = byte(str, i)
+                if c <= 32 then break end
+                if c >= 48 and c <= 57 then
+                    int = int * 10 + (c - 48)
+                else
+                    simple = false
+                end
+                i = i + 1
+            end
+            local v
+            if simple and i - j <= 15 and i > j + (neg and 1 or 0) then
+                v = neg and -int or int
+            else
+                v = tonumber_(str:sub(j, i - 1))
+            end
+            if k == 0 then
+                vx = v
+                k = 1
+            else
+                k = 0
+                if vx and v then
+                    n = n + 1
+                    points[n] = { x = vx, y = v }
+                end
+            end
         end
     end
     return points
@@ -241,19 +310,11 @@ end
 -- @param stroke Table with points array (each point has x, y)
 -- @return table {x0, y0, x1, y1} or nil if no points
 function Geometry.computeStrokeBbox(stroke)
-    if not stroke or not stroke.points or #stroke.points == 0 then
-        return nil
-    end
-    local p = stroke.points[1]
-    local x0, y0, x1, y1 = p.x, p.y, p.x, p.y
-    for i = 2, #stroke.points do
-        p = stroke.points[i]
-        if p.x < x0 then x0 = p.x end
-        if p.y < y0 then y0 = p.y end
-        if p.x > x1 then x1 = p.x end
-        if p.y > y1 then y1 = p.y end
-    end
-    return { x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+    if not stroke then return nil end
+    local b = strokeBounds(stroke)
+    if not b then return nil end
+    -- A copy: callers keep and extend the result (group bboxes).
+    return { x0 = b.x0, y0 = b.y0, x1 = b.x1, y1 = b.y1 }
 end
 
 --- Compute minimum pixel distance between two bounding boxes.
