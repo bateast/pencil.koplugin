@@ -81,6 +81,7 @@ local function makePencil(annotations, current_page)
         saves = 0,
     }, { __index = Pencil })
     function pencil:saveStrokes() self.saves = self.saves + 1 end
+    pencil.saveStrokesInBackground = pencil.saveStrokes  -- the deferred save runs in the background
     return pencil
 end
 

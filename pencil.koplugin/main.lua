@@ -32,7 +32,8 @@ local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local _ = require("gettext")
-local T = require("ffi/util").template
+local ffiutil = require("ffi/util")
+local T = ffiutil.template
 local time = require("ui/time")
 
 -- Check if device supports touch input
@@ -1067,6 +1068,8 @@ end
 function Pencil:loadSettings()
     local settings = G_reader_settings:readSetting("pencil_annotation_settings") or {}
     self.ink_layer_cache = settings.ink_layer_cache or false
+    -- On unless turned off: the strokes are saved by a child process.
+    self.background_save = settings.background_save ~= false
     -- Always start with pencil tool when opening a book
     self.current_tool = TOOL_PEN
     -- Input debug mode: log all input details
@@ -1115,6 +1118,7 @@ function Pencil:saveSettings()
         swap_eraser_and_highlighter = self.swap_eraser_and_highlighter,
         pen_width = self.tool_settings[TOOL_PEN].width,
         ink_layer_cache = self.ink_layer_cache,
+        background_save = self.background_save,
     })
 end
 
@@ -1345,6 +1349,18 @@ function Pencil:addToMainMenu(menu_items)
                                     timeout = 2,
                                 })
                             end
+                        end,
+                    },
+                    {
+                        text = _("Save ink in the background"),
+                        help_text = _("Write the strokes file from a separate process, so that saving a book with a lot of ink doesn't freeze the screen. Turn this off if saving ever fails or the device misbehaves after you stop writing. Closing the book and turning pages always save normally."),
+                        checked_func = function()
+                            return self.background_save ~= false
+                        end,
+                        callback = function()
+                            self.background_save = not (self.background_save ~= false)
+                            self:waitForBackgroundSave()
+                            self:saveSettings()
                         end,
                     },
                     {
@@ -1910,7 +1926,7 @@ function Pencil:scheduleDeferredWork()
         -- New ink's bookmark is only added here, so fold the page corner now
         -- rather than on the next page turn.
         self:refreshDogear()
-        self:saveStrokes()
+        self:saveStrokesInBackground()
     end
     self.pending_save = action
     UIManager:scheduleIn(self.save_delay_ms / 1000, action)
@@ -4705,33 +4721,35 @@ function Pencil:strokeFromSaved(saved)
     }
 end
 
--- Save strokes to our own file
-function Pencil:saveStrokes()
+-- Checks shared by the synchronous and background saves: returns the strokes
+-- file's path, or nil when there is nothing to (or nothing safe to) write.
+-- Also makes sure the sidecar folder exists.
+function Pencil:prepareStrokesSave()
     local filepath = self:getStrokesFilePath()
     logger.info("Pencil: saveStrokes - filepath =", filepath, "strokes count =", #self.strokes)
 
     if not filepath then
         logger.warn("Pencil: no filepath available for saving strokes")
-        return
+        return nil
     end
 
     -- Never overwrite a file from a newer Pencil (see loadStrokes).
     if self.strokes_file_too_new then
         logger.warn("Pencil: not saving - strokes file is from a newer Pencil:", filepath)
-        return
+        return nil
     end
 
     -- Safety: don't save empty data if strokes were never successfully loaded
     -- (prevents data loss if a crash causes save before load completes)
     if #self.strokes == 0 and not self.strokes_loaded then
         logger.warn("Pencil: refusing to save empty strokes (strokes never loaded)")
-        return
+        return nil
     end
 
     -- No ink and no file yet: nothing to save, so don't give every book
     -- that's merely opened an empty strokes file.
     if #self.strokes == 0 and not lfs.attributes(filepath, "mode") then
-        return
+        return nil
     end
 
     -- A book being written in for the first time may not have its sidecar
@@ -4744,32 +4762,150 @@ function Pencil:saveStrokes()
             logger.err("Pencil: failed to create sidecar folder:", sidecar_dir, "error:", err)
         end
     end
+    return filepath
+end
 
-    -- Convert strokes to saveable format (remove non-serializable values)
+-- The table written to the strokes file.
+-- Version 4 packs each stroke's points into a single "x y x y ..." string
+-- (field `p`) instead of an array of {x=,y=} tables, cutting serialize time +
+-- file size on heavily-annotated documents. v3 and earlier (points array)
+-- still load via strokeFromSaved's fallback.
+function Pencil:buildStrokesData()
     local saveable_strokes = {}
     for i, stroke in ipairs(self.strokes) do
         saveable_strokes[i] = self:strokeToSaveable(stroke)
     end
-
-    -- Serialize and write. Version 4 packs each stroke's points into a single
-    -- "x y x y ..." string (field `p`) instead of an array of {x=,y=} tables,
-    -- cutting serialize time + file size on heavily-annotated documents. v3 and
-    -- earlier (points array) still load via strokeFromSaved's fallback.
-    local data = {
+    return {
         version = STROKES_FILE_VERSION,
         strokes = saveable_strokes,
         annotation_groups = self.annotation_groups,
     }
+end
 
-    local f, err = io.open(filepath, "w")
-    if f then
-        f:write("return " .. require("dump")(data))
-        f:close()
+-- Serialize `data` into `filepath` without ever leaving a half-written file:
+-- write a temporary file next to it, then rename it over the real one (atomic
+-- on the same filesystem). A crash, a kill or a dead battery mid-write used to
+-- truncate the strokes file, and with it all the ink of the book.
+-- Plain function (no self): it also runs in the background save's child.
+function Pencil.writeStrokesFile(filepath, data)
+    local tmp = filepath .. ".tmp"
+    local f, err = io.open(tmp, "w")
+    if not f then return false, err end
+    local ok, werr = pcall(function()
+        assert(f:write("return " .. require("dump")(data)))
+        assert(f:flush())
+    end)
+    local closed, cerr = f:close()
+    if not ok or not closed then
+        os.remove(tmp)
+        return false, (not ok) and werr or cerr
+    end
+    local renamed, rerr = os.rename(tmp, filepath)
+    if not renamed then
+        os.remove(tmp)
+        return false, rerr
+    end
+    return true
+end
+
+-- Save the strokes now, and return once they are on disk. A background save
+-- still running is waited for first, so two writers never overlap and the
+-- file always ends up holding the latest state.
+function Pencil:saveStrokes()
+    self:waitForBackgroundSave()
+    local filepath = self:prepareStrokesSave()
+    if not filepath then return end
+
+    local ok, err = Pencil.writeStrokesFile(filepath, self:buildStrokesData())
+    if ok then
         self:rememberStrokesFilePath(filepath)
         logger.info("Pencil: saved", #self.strokes, "strokes to", filepath)
     else
-        logger.err("Pencil: failed to open file for writing:", filepath, "error:", err)
+        logger.err("Pencil: failed to write strokes file:", filepath, "error:", err)
     end
+end
+
+-- Background save --------------------------------------------------------
+--
+-- Serializing every stroke of the book and writing the file takes time that
+-- grows with the amount of ink (about 0.1 s per 1000 strokes on a PC, many
+-- times that on an e-reader), and it used to happen on the main thread, right
+-- when the user pauses writing or turns the page. Instead the debounced save
+-- forks (ffi/util runInSubProcess): the child sees a consistent snapshot of
+-- the memory, builds the data and writes the file at low priority, then
+-- reports "ok" or the error through a pipe, since a child's exit status is
+-- always 0. The parent only pays for the fork() (about a millisecond).
+--
+-- At most one child runs at a time. A save asked for meanwhile is remembered
+-- and runs when the child is done. Anything that must be on disk before it
+-- goes on (saveStrokes: page change, close, ...) waits for the child and then
+-- saves synchronously. If the fork fails or the setting is off, the save is
+-- simply the synchronous one.
+
+local BACKGROUND_SAVE_POLL_S = 0.5
+
+function Pencil:saveStrokesInBackground()
+    if self.background_save == false
+            or not ffiutil.runInSubProcess or not ffiutil.isSubProcessDone then
+        return self:saveStrokes()
+    end
+    if self._save_job then
+        self._save_job.again = true
+        return
+    end
+    local filepath = self:prepareStrokesSave()
+    if not filepath then return end
+
+    local pid, read_fd = ffiutil.runInSubProcess(function(_, write_fd)
+        local ok, err = pcall(function()
+            local written, werr = Pencil.writeStrokesFile(filepath, self:buildStrokesData())
+            assert(written, werr)
+        end)
+        ffiutil.writeToFD(write_fd, ok and "ok" or ("error: " .. tostring(err)), true)
+    end, true)
+    if not pid then
+        logger.warn("Pencil: background save unavailable, saving now:", read_fd)
+        return self:saveStrokes()
+    end
+
+    self._save_job = { pid = pid, read_fd = read_fd, filepath = filepath }
+    local job = self._save_job
+    job.poll = function()
+        if self._save_job ~= job then return end
+        if ffiutil.isSubProcessDone(job.pid) then
+            self:finishBackgroundSave()
+        else
+            UIManager:scheduleIn(BACKGROUND_SAVE_POLL_S, job.poll)
+        end
+    end
+    UIManager:scheduleIn(BACKGROUND_SAVE_POLL_S, job.poll)
+end
+
+-- Collect the result of the background save: `blocking` waits for the child.
+function Pencil:finishBackgroundSave(blocking)
+    local job = self._save_job
+    if not job then return end
+    self._save_job = nil
+    UIManager:unschedule(job.poll)
+    if blocking then ffiutil.isSubProcessDone(job.pid, true) end
+    local result = ffiutil.readAllFromFD(job.read_fd)
+    if result == "ok" then
+        self:rememberStrokesFilePath(job.filepath)
+        logger.info("Pencil: saved", #self.strokes, "strokes in the background to", job.filepath)
+    else
+        -- Nothing reached the file (or we can't tell): try again, in the
+        -- foreground, so the failure is also reported by the usual path.
+        logger.warn("Pencil: background save failed:", result ~= "" and result or "no answer from the child")
+        job.again = true
+    end
+    if job.again and not blocking then
+        self:scheduleDeferredWork()
+    end
+end
+
+-- Make sure no background save is running (called before any synchronous one).
+function Pencil:waitForBackgroundSave()
+    if self._save_job then self:finishBackgroundSave(true) end
 end
 
 -- Handle document close
