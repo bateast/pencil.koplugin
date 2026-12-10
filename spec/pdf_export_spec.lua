@@ -68,6 +68,13 @@ function W.mupdf_pdf_set_annot_contents(_, annot, s)
     annot.contents = s
     return true
 end
+-- Optional /NM accessors (koreader-base wrappers proposed for the identifier).
+function W.mupdf_pdf_annot_name(_, annot) return annot.name end
+function W.mupdf_pdf_set_annot_name(_, annot, s)
+    if W.failing.name then return false end
+    annot.name = s
+    return true
+end
 function W.mupdf_pdf_set_annot_border_width(_, annot, w) annot.width = w; return ok_unless("border_width") end
 function W.mupdf_pdf_set_annot_color() return ok_unless("color") end
 function W.mupdf_pdf_set_annot_opacity() return ok_unless("opacity") end
@@ -135,6 +142,10 @@ local function load_pencil()
 end
 
 local Pencil = load_pencil()
+-- The fake has the /NM accessors, but the suite below targets the /Contents
+-- tag (older KOReader builds); the /NM describe block switches them on.
+assert.is_true(Pencil._ink.has_name)
+Pencil._ink.has_name = false
 
 local function fakeColor(r, g, b)
     local c = { r = r, g = g, b = b }
@@ -1002,5 +1013,103 @@ describe("PDF export: annotation text as comment (strokes file v5)", function()
         assert.equals("g1", back.transcription_group_id)
         assert.equals("en_US", back.transcription_language)
         assert.equals(5, back.transcription_datetime)
+    end)
+end)
+
+describe("PDF export: tag in /NM, /Contents left to the annotation text", function()
+    local function ink(doc, pageno)
+        local out = {}
+        for _, a in ipairs(doc.page(pageno).annots) do
+            if a.type == PDF_ANNOT_INK then out[#out + 1] = a end
+        end
+        return out
+    end
+
+    before_each(function() Pencil._ink.has_name = true end)
+    after_each(function() Pencil._ink.has_name = false; W.failing.name = nil end)
+
+    it("puts the tag in /NM and leaves /Contents empty without text", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } })
+        p:autoSaveInkToPdf()
+        local a = ink(doc, 1)[1]
+        assert.equals(s.annot_id, a.name)
+        assert.is_nil(a.contents)
+    end)
+
+    it("writes the transcription as pure /Contents, on one stroke only", function()
+        local p, doc = new_pencil()
+        local a = draw(p, 1, { { x = 1, y = 1 } })
+        local b = draw(p, 1, { { x = 2, y = 2 } })
+        add_group(p, { 1, 2 }, "  hello\r\nworld  ")
+        p:autoSaveInkToPdf()
+        local annots = ink(doc, 1)
+        assert.equals("hello\nworld", annots[1].contents)
+        assert.equals(a.annot_id, annots[1].name)
+        assert.is_nil(annots[2].contents)
+        assert.equals(b.annot_id, annots[2].name)
+    end)
+
+    it("erases by /NM and leaves other apps' ink alone", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } })
+        add_group(p, { 1 }, "note")
+        p:autoSaveInkToPdf(); p:settleStagedStrokes(true)
+        local other = { page = doc.page(1), type = PDF_ANNOT_INK, name = "someone-else", contents = "kop-ink-fake" }
+        table.insert(doc.page(1).annots, other)
+        assert.equals(1, p:deleteEmbeddedAnnotationsFor({ s }))
+        assert.same({ other }, ink(doc, 1))
+        assert.is_nil(s.embedded_nm)
+    end)
+
+    it("still erases ink written with the tag in /Contents", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } }, { embedded = true, annot_id = "kop-ink-old" })
+        add_ink(doc, 1, "note\nkop-ink-old")
+        assert.equals(1, p:deleteEmbeddedAnnotationsFor({ s }))
+        assert.equals(0, #ink(doc, 1))
+    end)
+
+    it("migrates a /Contents-tagged stroke to /NM once, without duplicating", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } }, { embedded = true, annot_id = "kop-ink-old" })
+        add_ink(doc, 1, "kop-ink-old")
+        assert.equals(1, p:autoSaveInkToPdf()); p:settleStagedStrokes(true)
+        local annots = ink(doc, 1)
+        assert.equals(1, #annots)
+        assert.equals("kop-ink-old", annots[1].name)
+        assert.is_nil(annots[1].contents)
+        assert.is_true(s.embedded_nm)
+        assert.equals(0, p:autoSaveInkToPdf())  -- migrated: nothing more to do
+    end)
+
+    it("re-embeds when the text changes, keeping the tag in /NM", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } })
+        local g = add_group(p, { 1 }, nil)
+        p:autoSaveInkToPdf(); p:settleStagedStrokes(true)
+        g.transcription = "first"
+        assert.equals(1, p:autoSaveInkToPdf()); p:settleStagedStrokes(true)
+        g.transcription = "second"
+        assert.equals(1, p:autoSaveInkToPdf()); p:settleStagedStrokes(true)
+        local annots = ink(doc, 1)
+        assert.equals(1, #annots)
+        assert.equals("second", annots[1].contents)
+        assert.equals(s.annot_id, annots[1].name)
+    end)
+
+    it("keeps the stroke as overlay ink when the /NM setter fails", function()
+        local p, doc = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } })
+        W.failing.name = true
+        assert.equals(0, p:autoSaveInkToPdf())
+        assert.equals(0, #ink(doc, 1))
+        assert.is_nil(s.staged)
+    end)
+
+    it("persists where the tag lives", function()
+        local p = new_pencil()
+        local s = draw(p, 1, { { x = 1, y = 1 } }, { embedded = true, embedded_nm = true })
+        assert.is_true(p:strokeFromSaved(p:strokeToSaveable(s)).embedded_nm)
     end)
 end)
