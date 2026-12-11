@@ -94,7 +94,20 @@ local InkAnnot = (function()
     -- Probe: the symbol resolves lazily and errors if the lib lacks it.
     if not pcall(function() return W.mupdf_pdf_set_annot_ink_list end) then return nil end
     local ink_ok, ink_type = pcall(function() return ffi.C.PDF_ANNOT_INK end)
-    return { ffi = ffi, W = W, PDF_ANNOT_INK = ink_ok and ink_type or 15 }
+    -- accessors for the annotation's /NM (name) entry, the PDF
+    -- field meant for a per-annotation identifier. When present the ink tag
+    -- lives there and /Contents is left for the annotation's own text. Older
+    -- builds don't have them (declared by mupdf_h.lua once koreader-base ships
+    -- them; the cdef below is a no-op/ignored if it is already declared or the
+    -- library lacks the symbols), and then the tag stays in /Contents.
+    pcall(ffi.cdef, [[
+        const char *mupdf_pdf_annot_name(fz_context *, pdf_annot *);
+        bool mupdf_pdf_set_annot_name(fz_context *, pdf_annot *, const char *);
+    ]])
+    local has_name = pcall(function()
+        assert(W.mupdf_pdf_annot_name and W.mupdf_pdf_set_annot_name)
+    end)
+    return { ffi = ffi, W = W, PDF_ANNOT_INK = ink_ok and ink_type or 15, has_name = has_name }
 end)()
 
 -- Human-readable tool name for toasts and menus.
@@ -5426,22 +5439,49 @@ function Pencil:strokeToInkOpts(stroke)
     }
 end
 
--- Tag prefix carried in each embedded ink annotation's /Contents. Lets us
--- recognise (and only ever delete) annotations this plugin created.
+-- Tag prefix carried by each embedded ink annotation. Lets us recognise (and
+-- only ever delete) annotations this plugin created.
 local INK_TAG_PREFIX = "kop-ink-"
 
--- An ink annotation's /Contents is "<comment text>\n<tag>" when its stroke
--- carries a group's transcription, or just "<tag>" otherwise (always the case
--- for annotations written before v5). The tag is always the last line, so the
--- eraser finds it whatever the comment says; the text comes first so PDF
--- readers show it as the note's text.
+-- Where the tag lives:
+--  * When MuPDF's wrapper can write /NM (InkAnnot.has_name), the tag is the
+--    annotation's /NM, the PDF identifier field, and /Contents holds only the
+--    annotation's text (the group's transcription), or nothing.
+--  * Otherwise (older builds, and every annotation written before /NM was
+--    used) the tag is carried in /Contents: "<comment text>\n<tag>" when the
+--    stroke has a transcription, or just "<tag>". The tag is always the last
+--    line, so the eraser finds it whatever the comment says.
+-- Reading always accepts both, so annotations written either way are found,
+-- erased and (when /NM is available) migrated to /NM on their next refresh.
 local function inkTagFromContents(contents)
     return (contents or ""):match("([^\n]*)$")
 end
 
-local function inkContents(tag, text)
-    if text and text ~= "" then return text .. "\n" .. tag end
-    return tag
+-- The plugin tag of an annotation, or nil when it isn't one of ours.
+local function ownInkTag(ctx, annot)
+    local ffi, W = InkAnnot.ffi, InkAnnot.W
+    if InkAnnot.has_name then
+        local nptr = W.mupdf_pdf_annot_name(ctx, annot)
+        local name = nptr ~= nil and ffi.string(nptr) or ""
+        if name:sub(1, #INK_TAG_PREFIX) == INK_TAG_PREFIX then return name end
+    end
+    local cptr = W.mupdf_pdf_annot_contents(ctx, annot)
+    local tag = inkTagFromContents(cptr ~= nil and ffi.string(cptr) or "")
+    if tag:sub(1, #INK_TAG_PREFIX) == INK_TAG_PREFIX then return tag end
+    return nil
+end
+
+-- Write the tag and the annotation text. Returns ok, tag_in_name.
+local function setInkIdentity(ctx, annot, tag, text)
+    local W = InkAnnot.W
+    local has_text = text and text ~= ""
+    if InkAnnot.has_name then
+        local ok = W.mupdf_pdf_set_annot_name(ctx, annot, tag)
+            and (not has_text or W.mupdf_pdf_set_annot_contents(ctx, annot, text))
+        return ok and true or false, true
+    end
+    local contents = has_text and (text .. "\n" .. tag) or tag
+    return W.mupdf_pdf_set_annot_contents(ctx, annot, contents) and true or false, false
 end
 
 -- Normalise a group's transcription for use as a PDF comment: no NULs, "\n"
@@ -5453,8 +5493,8 @@ local function pdfCommentText(text)
     return text
 end
 
--- Delete the ink annotations on the already-open `page` whose /Contents tag
--- is in `tags` (a set). Only the given tags are touched: ink from other apps,
+-- Delete the ink annotations on the already-open `page` whose tag (/NM, or
+-- the last line of /Contents) is in `tags` (a set). Only the given tags are touched: ink from other apps,
 -- and plugin ink this sidecar doesn't own (e.g. drawn on another device), is
 -- never deleted. Returns the number deleted.
 local function deleteTaggedInk(page, tags)
@@ -5469,9 +5509,8 @@ local function deleteTaggedInk(page, tags)
         -- Grab next before a possible delete unlinks the current one.
         local next_annot = W.mupdf_pdf_next_annot(ctx, annot)
         if W.mupdf_pdf_annot_type(ctx, annot) == InkAnnot.PDF_ANNOT_INK then
-            local cptr = W.mupdf_pdf_annot_contents(ctx, annot)
-            local tag = inkTagFromContents(cptr ~= nil and ffi.string(cptr) or "")
-            if tag:sub(1, #INK_TAG_PREFIX) == INK_TAG_PREFIX and tags[tag] then
+            local tag = ownInkTag(ctx, annot)
+            if tag and tags[tag] then
                 page:deleteAnnotation(annot)  -- raises if MuPDF refuses
                 deleted = deleted + 1
             end
@@ -5508,13 +5547,19 @@ local function buildInkAnnot(page, points, opts)
 
     local annot = W.mupdf_pdf_create_annot(ctx, pdf_page, InkAnnot.PDF_ANNOT_INK)
     if annot == nil then return false end
+    local tag_in_name = false
     local ok = W.mupdf_pdf_set_annot_ink_list(ctx, annot, 1, counts, vertices)
         and W.mupdf_pdf_set_annot_color(ctx, annot, 3, color)
         and W.mupdf_pdf_set_annot_border_width(ctx, annot, opts.width or 1.0)
         and W.mupdf_pdf_set_annot_opacity(ctx, annot, opts.opacity or 1.0)
-        -- The tag in /Contents (last line) is how erase, undo and clear find
-        -- it later; any transcription goes above it as the comment text.
-        and W.mupdf_pdf_set_annot_contents(ctx, annot, inkContents(opts.annot_id, opts.text))
+        -- The tag (in /NM when available, else the last line of /Contents) is
+        -- how erase, undo and clear find it later. With /NM, /Contents is
+        -- purely the annotation text, which PDF readers show as the note.
+        and (function()
+            local done
+            done, tag_in_name = setInkIdentity(ctx, annot, opts.annot_id, opts.text)
+            return done
+        end)()
         -- Synthesize the /Rect and /AP appearance stream, so the annotation
         -- renders in any PDF viewer (not just KOReader's geometry renderer).
         and W.mupdf_pdf_update_annot(ctx, annot)
@@ -5522,7 +5567,7 @@ local function buildInkAnnot(page, points, opts)
         page:deleteAnnotation(annot)
         return false
     end
-    return true
+    return true, tag_in_name
 end
 
 -- Whether a stroke still needs embedding (neither in the file nor staged).
@@ -5534,6 +5579,11 @@ end
 local function needsEmbedding(stroke, texts)
     if stroke.page == nil or stroke.staged then return false end
     if not stroke.embedded then return true end
+    -- Written with the tag in /Contents but /NM is available now: rewrite it
+    -- once so /Contents is left to the annotation text alone.
+    if InkAnnot.has_name and not stroke.embedded_nm and type(stroke.page_points) == "table" then
+        return true
+    end
     return texts ~= nil
         and type(stroke.page_points) == "table"
         and stroke.embedded_text ~= texts[stroke]
@@ -5604,18 +5654,21 @@ function Pencil:stageStrokesInk(strokes)
                 local opts = self:strokeToInkOpts(e.stroke)
                 opts.annot_id = e.stroke.annot_id or self:nextAnnotId()
                 opts.text = e.text
-                if buildInkAnnot(page, e.points, opts) then
+                local built, in_name = buildInkAnnot(page, e.points, opts)
+                if built then
                     -- Keep the tag even if the write later fails: a retry
                     -- reuses it and replaces any copy that did reach the file.
                     e.stroke.annot_id = opts.annot_id
                     e.stroke.staged = true
                     e.stroke._staged_text = e.text
+                    e.stroke._staged_nm = in_name or nil
                     staged = staged + 1
                 else
                     -- A refresh already deleted the stroke's old copy above:
                     -- it must go back to overlay ink and be retried.
                     e.stroke.embedded = nil
                     e.stroke.embedded_text = nil
+                    e.stroke.embedded_nm = nil
                     logger.warn("Pencil: could not build ink annotation on page", pageno)
                 end
             end
@@ -5644,8 +5697,10 @@ function Pencil:settleStagedStrokes(written)
             if written then
                 stroke.embedded = true
                 stroke.embedded_text = stroke._staged_text
+                stroke.embedded_nm = stroke._staged_nm
             end
             stroke._staged_text = nil
+            stroke._staged_nm = nil
         end
     end
 end
@@ -5925,6 +5980,8 @@ function Pencil:deleteEmbeddedAnnotationsFor(strokes)
     for _, stroke in ipairs(strokes) do
         stroke.embedded = nil
         stroke.embedded_text = nil
+        stroke.embedded_nm = nil
+        stroke._staged_nm = nil
         stroke.staged = nil
         stroke._staged_text = nil
         stroke.annot_id = nil
@@ -6578,6 +6635,7 @@ function Pencil:strokeToSaveable(stroke)
         embedded = stroke.embedded,
         annot_id = stroke.annot_id,      -- tag of its PDF annotation (for the eraser)
         et = stroke.embedded_text,       -- comment text written into that annotation (v5)
+        en = stroke.embedded_nm,         -- its tag is in /NM, not /Contents
         -- v5: handwriting transcription of the stroke's annotation group.
         transcription = stroke.transcription,
         transcription_group_id = stroke.transcription_group_id,
@@ -6636,6 +6694,7 @@ function Pencil:strokeFromSaved(saved)
         embedded = saved.embedded,
         annot_id = saved.annot_id,
         embedded_text = saved.et,
+        embedded_nm = saved.en,
         transcription = saved.transcription,
         transcription_group_id = saved.transcription_group_id,
         transcription_language = saved.transcription_language,
@@ -6897,5 +6956,8 @@ function Pencil:onUpdatePos()
     self.eraser_deleted = nil
     self:backfillMissingImages()
 end
+
+-- Test hook: lets specs switch the optional /NM support on and off.
+Pencil._ink = InkAnnot
 
 return Pencil

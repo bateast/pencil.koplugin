@@ -1,0 +1,54 @@
+diff --git a/ffi-cdecl/wrap-mupdf_cdecl.c b/ffi-cdecl/wrap-mupdf_cdecl.c
+index 3d7f39c..9ea36ef 100644
+--- a/ffi-cdecl/wrap-mupdf_cdecl.c
++++ b/ffi-cdecl/wrap-mupdf_cdecl.c
+@@ -161,6 +161,8 @@ cdecl_func(mupdf_pdf_create_annot)
+ cdecl_func(mupdf_pdf_delete_annot)
+ cdecl_func(mupdf_pdf_set_annot_quad_points)
+ cdecl_func(mupdf_pdf_set_annot_contents)
++cdecl_func(mupdf_pdf_annot_name)
++cdecl_func(mupdf_pdf_set_annot_name)
+ cdecl_func(mupdf_pdf_set_annot_color)
+ cdecl_func(mupdf_pdf_set_annot_opacity)
+ cdecl_func(mupdf_pdf_set_annot_ink_list)
+diff --git a/ffi/mupdf_h.lua b/ffi/mupdf_h.lua
+index 444c64d..9c0dd51 100644
+--- a/ffi/mupdf_h.lua
++++ b/ffi/mupdf_h.lua
+@@ -283,6 +283,8 @@ pdf_annot *mupdf_pdf_create_annot(fz_context *, pdf_page *, enum pdf_annot_type)
+ bool mupdf_pdf_delete_annot(fz_context *, pdf_page *, pdf_annot *);
+ bool mupdf_pdf_set_annot_quad_points(fz_context *, pdf_annot *, int, const fz_quad *);
+ bool mupdf_pdf_set_annot_contents(fz_context *, pdf_annot *, const char *);
++const char *mupdf_pdf_annot_name(fz_context *, pdf_annot *);
++bool mupdf_pdf_set_annot_name(fz_context *, pdf_annot *, const char *);
+ bool mupdf_pdf_set_annot_color(fz_context *, pdf_annot *, int, const float[4]);
+ bool mupdf_pdf_set_annot_opacity(fz_context *, pdf_annot *, float);
+ bool mupdf_pdf_set_annot_ink_list(fz_context *, pdf_annot *, int, const int *, const fz_point *);
+diff --git a/wrap-mupdf.h b/wrap-mupdf.h
+index 80480a1..001fd3c 100644
+--- a/wrap-mupdf.h
++++ b/wrap-mupdf.h
+@@ -176,6 +176,23 @@ MUPDF_WRAP_BOOL(mupdf_pdf_set_annot_quad_points,
+ MUPDF_WRAP_BOOL(mupdf_pdf_set_annot_contents,
+     pdf_set_annot_contents(ctx, annot, text),
+     pdf_annot *annot, const char *text)
++// /NM: the annotation's unique name (PDF 32000-1, 12.5.2). Lets callers tag an
++// annotation without borrowing /Contents, which readers show as the note text.
++MUPDF_WRAP(mupdf_pdf_annot_name, const char*, NULL,
++    ret = pdf_dict_get_text_string(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(NM)),
++    pdf_annot *annot)
++MUPDF_WRAP_BOOL(mupdf_pdf_set_annot_name,
++    pdf_document *doc = pdf_annot_page(ctx, annot)->doc;
++    pdf_begin_operation(ctx, doc, "Set name");
++    fz_try(ctx) {
++        pdf_dict_put_text_string(ctx, pdf_annot_obj(ctx, annot), PDF_NAME(NM), name);
++        pdf_dirty_annot(ctx, annot);
++        pdf_end_operation(ctx, doc);
++    } fz_catch(ctx) {
++        pdf_abandon_operation(ctx, doc);
++        fz_rethrow(ctx);
++    },
++    pdf_annot *annot, const char *name)
+ MUPDF_WRAP(mupdf_pdf_first_annot, pdf_annot*, NULL,
+      ret = pdf_first_annot(ctx, page),
+      pdf_page *page)
