@@ -11,6 +11,7 @@ local CenterContainer = require("ui/widget/container/centercontainer")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
+local DocSettings = require("docsettings")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
@@ -866,6 +867,13 @@ function Pencil:addRawPoint(x, y)
         and self.current_stroke.color_name ~= "Black"
         and self.current_stroke.color_name ~= "Gray" then
         color = color:invert()
+    end
+
+    -- Highlighter strokes are blended (see drawHighlighterSegment), which takes
+    -- care of night mode itself, so they use the stroke's own color.
+    local is_highlighter = self.current_stroke.tool == TOOL_HIGHLIGHTER
+    if is_highlighter then
+        color = self.current_stroke.color
     end
 
     -- Draw to framebuffer and track dirty region
@@ -2024,6 +2032,7 @@ function Pencil:addToMainMenu(menu_items)
                             self:editAllRecognizedText()
                         end,
                     },
+                    {
                         text = _("Live black preview"),
                         help_text = _("Draw colored pen strokes in black while writing for faster visual feedback on color e-ink devices. The final delayed refresh redraws them using the selected color."),
                         checked_func = function()
@@ -2041,7 +2050,8 @@ function Pencil:addToMainMenu(menu_items)
                             })
                         end,
                     },
-                separator = true,
+                    separator = true,
+                },
             },
             {
                 text = _("Input debug mode"),
@@ -2470,34 +2480,13 @@ function Pencil:scheduleDelayedRefresh()
         if self.pending_refresh == action then self.pending_refresh = nil end
         local bbox = self.pending_refresh_bbox
         self.pending_refresh_bbox = nil
-        if bbox then
-            -- Scope the fast refresh to the region the recent strokes touched,
-            -- so only that part of the panel updates. The strokes are already
-            -- in the framebuffer; this only pushes them to the e-ink panel.
-            bbox = PencilGeometry.bboxClampToScreen(bbox, Screen:getWidth(), Screen:getHeight())
-            local rw = bbox.x1 - bbox.x0
-            local rh = bbox.y1 - bbox.y0
-            if rw > 0 and rh > 0 then
-                local region = Geom:new{ x = bbox.x0, y = bbox.y0, w = rw, h = rh }
-                UIManager:setDirty(self.view, "fast", region)
-            else
-                UIManager:setDirty(self.view, "fast")
-            end
-        else
-            -- No tracked region (e.g. refresh scheduled without a finished
-            -- stroke) — fall back to a full-view fast refresh.
-            UIManager:setDirty(self.view, "fast")
-        end
-        if self.pending_refresh == action then
-            self.pending_refresh = nil
-        end
         local color_strokes = self.pending_color_strokes
 
         self.pending_refresh_bbox = nil
         self.pending_color_strokes = {}
 
         if not bbox then
-            logger.dbg("Pencil: delayed color refresh skipped: no bbox")
+            UIManager:setDirty(self.view, "fast")
             return
         end
 
@@ -2530,8 +2519,12 @@ function Pencil:scheduleDelayedRefresh()
             end
         end
 
-        -- Update only the area occupied by the recently finished strokes.
-        Screen:refreshUI(rx, ry, rw, rh)
+        -- Refresh colored preview ink in UI mode, otherwise use the fast waveform.
+        if color_strokes and #color_strokes > 0 then
+            Screen:refreshUI(rx, ry, rw, rh)
+        else
+            UIManager:setDirty(self.view, "fast", Geom:new{ x = rx, y = ry, w = rw, h = rh })
+        end
 
         logger.dbg(
             "Pencil: delayed color refresh triggered for bbox",
@@ -4706,8 +4699,7 @@ end
 
 -- Directory holding per-group preview JPEGs for this document.
 function Pencil:getImagesDir()
-    if not self.ui or not self.ui.doc_settings then return nil end
-    local sidecar_dir = self.ui.doc_settings.doc_sidecar_dir
+    local sidecar_dir = self:getSidecarDir()
     if not sidecar_dir then return nil end
     return sidecar_dir .. "/pencil_images"
 end
@@ -6091,6 +6083,7 @@ end
 
 -- Build a rectangle blender for translucent highlighter ink.
 function Pencil:getHighlighterBlender(bb, color, alpha)
+    local legacy = alpha == nil
     alpha = alpha or 0xFF
     local c = (color or Blitbuffer.Color8(0xDD)):getColorRGB32()
     local r, g, b = c.r, c.g, c.b
@@ -6102,10 +6095,13 @@ function Pencil:getHighlighterBlender(bb, color, alpha)
             math.floor(255 - (255 - b) * k + 0.5), 0xFF)
     end
     if bb.getInverse and bb:getInverse() == 1 and bb.blendRectRGB32 then
-        local over = Blitbuffer.ColorRGB32(r, g, b, alpha):invert()
+        local night_alpha = legacy
+            and math.floor(0xFF * (G_reader_settings:readSetting("highlight_lighten_factor") or 0.2))
+            or alpha
+        local over = Blitbuffer.ColorRGB32(255 - r, 255 - g, 255 - b, night_alpha)
         return function(x, y, w, h) bb:blendRectRGB32(x, y, w, h, over) end
     elseif bb.multiplyRectRGB then
-        local mul = mixWithWhite()
+        local mul = legacy and color or mixWithWhite()
         return function(x, y, w, h) bb:multiplyRectRGB(x, y, w, h, mul) end
     elseif bb.blendRectRGB32 then
         local over = Blitbuffer.ColorRGB32(r, g, b, alpha)
@@ -6125,7 +6121,7 @@ function Pencil:paintHighlighterStroke(bb, stroke, dx, dy)
             rects = PencilGeometry.strokeCoverageRects(points, width) }
         stroke.hl_cache = cache
     end
-    local blend = self:getHighlighterBlender(bb, stroke.color, stroke.alpha)
+    local blend = self:getHighlighterBlender(bb, stroke.color or Blitbuffer.Color8(0xDD), stroke.alpha)
     dx, dy = dx or 0, dy or 0
     for _, r in ipairs(cache.rects) do
         blend(r.x + dx, r.y + dy, r.w, r.h)
@@ -6149,13 +6145,19 @@ function Pencil:drawLiveHighlighter(stroke, x1, y1, x2, y2)
 end
 
 -- Kept for compatibility with external callers; full strokes use coverage-aware rendering.
-function Pencil:drawHighlighterSegment(bb, x1, y1, x2, y2, width, color, alpha)
+function Pencil:drawHighlighterSegment(bb, x1, y1, x2, y2, width, color, stroke_or_alpha)
+    local stroke = type(stroke_or_alpha) == "table" and stroke_or_alpha or nil
+    local alpha = stroke and stroke.alpha or stroke_or_alpha
+    if type(alpha) ~= "number" then alpha = nil end
     local blend = self:getHighlighterBlender(bb, color, alpha)
-    local cov = PencilGeometry.newCoverage()
-    local stamps = PencilGeometry.segmentStamps(x1, y1, x2, y2, width)
-    for i = 1, #stamps, 2 do
-        local rects = PencilGeometry.coverageAddRect(cov, stamps[i], stamps[i + 1], width, width, true)
-        for _, r in ipairs(rects) do blend(r.x, r.y, r.w, r.h) end
+    local rows = PencilGeometry.mergeRows(
+        PencilGeometry.addSegmentRows({}, x1, y1, x2, y2, width))
+    if stroke then
+        stroke._hl_cover = stroke._hl_cover or {}
+        rows = PencilGeometry.subtractCover(stroke._hl_cover, rows)
+    end
+    for _, rect in ipairs(PencilGeometry.rowsToRects(rows)) do
+        blend(rect.x, rect.y, rect.w, rect.h)
     end
 end
 
@@ -6413,13 +6415,39 @@ function Pencil:paintTo(bb, x, y)
     end
 end
 
+-- The folder this book's ink lives in: the one KOReader keeps the book's
+-- metadata in, per "Book metadata location" (next to the book, in
+-- docsettings/, or in hash/). Before #12 this was always the folder next to
+-- the book.
+--
+-- Resolved once per document path, so changing the setting mid-book doesn't
+-- split the ink across two folders: it moves on the next open, which is also
+-- when KOReader moves its own metadata (DocSettings:flush on close).
+function Pencil:getSidecarDir()
+    local ui = self.ui
+    if not ui then return nil end
+    local doc_path = ui.document and ui.document.file
+    local cache = self._sidecar_dir_cache
+    if cache and cache.path == doc_path then return cache.dir end
+
+    local dir
+    if type(doc_path) == "string" and doc_path ~= "" then
+        local ok, preferred = pcall(DocSettings.getSidecarDir, DocSettings, doc_path)
+        if ok and type(preferred) == "string" and preferred ~= "" then
+            dir = preferred
+        end
+    end
+    -- Fallback when the document path isn't known yet.
+    dir = dir or (ui.doc_settings and ui.doc_settings.doc_sidecar_dir)
+    if dir and doc_path then
+        self._sidecar_dir_cache = { path = doc_path, dir = dir }
+    end
+    return dir
+end
+
 -- Get the pencil strokes file path for this document
 function Pencil:getStrokesFilePath()
-    if not self.ui or not self.ui.doc_settings then
-        logger.warn("Pencil: doc_settings not available")
-        return nil
-    end
-    local sidecar_dir = self.ui.doc_settings.doc_sidecar_dir
+    local sidecar_dir = self:getSidecarDir()
     if sidecar_dir then
         return sidecar_dir .. "/pencil_strokes.lua"
     end
@@ -6435,9 +6463,70 @@ function Pencil:rememberStrokesFilePath(filepath)
     end
 end
 
--- Recover pencil_strokes.lua after KOReader moves metadata.lua to a new
--- sidecar following a document rename. Both paths are assumed to be on the
--- same filesystem, so os.rename provides an atomic move.
+-- Move a file. os.rename is atomic but only works within one filesystem; a
+-- book on an SD card with its metadata in docsettings/ on internal storage
+-- needs a copy. The original is only removed once a complete copy exists, so
+-- a failed move never loses it. Returns true, or nil and an error.
+local function moveFile(from, to)
+    local ok, err = os.rename(from, to)
+    if ok then return true end
+    local copy_err = require("ffi/util").copyFile(from, to)
+    local size = lfs.attributes(from, "size")
+    if copy_err or not size or lfs.attributes(to, "size") ~= size then
+        os.remove(to)
+        return nil, copy_err or err or "incomplete copy"
+    end
+    os.remove(from)
+    return true
+end
+
+-- Move a folder of files (pencil_images/ is flat). Files that fail to move
+-- stay where they were.
+local function moveDir(from, to)
+    if os.rename(from, to) then return true end
+    if not require("util").makePath(to) then return nil, "cannot create " .. to end
+    local all_ok = true
+    for name in lfs.dir(from) do
+        if name ~= "." and name ~= ".." then
+            if not moveFile(from .. "/" .. name, to .. "/" .. name) then all_ok = false end
+        end
+    end
+    if all_ok then lfs.rmdir(from) end
+    return all_ok or nil, "some files could not be moved"
+end
+
+-- Where this book's ink was saved before, if not where it belongs now: the
+-- path remembered in its metadata (set on every save), or otherwise any of the
+-- three places KOReader can keep a book's metadata.
+function Pencil:findPreviousStrokesFile(current)
+    local settings = self.ui and self.ui.doc_settings
+    local remembered = settings and settings:readSetting(STROKES_PATH_SETTING)
+    if type(remembered) == "string" and remembered ~= "" and remembered ~= current
+            and lfs.attributes(remembered, "mode") == "file" then
+        return remembered
+    end
+    local doc_path = self.ui and self.ui.document and self.ui.document.file
+    if type(doc_path) ~= "string" then return nil end
+    local locations = { "doc", "dir" }
+    -- The hash location means hashing the book, so only look there when
+    -- KOReader says some book uses it.
+    local ok_hash, hash_used = pcall(DocSettings.isHashLocationEnabled)
+    if ok_hash and hash_used == true then locations[3] = "hash" end
+    for _, location in ipairs(locations) do
+        local ok, dir = pcall(DocSettings.getSidecarDir, DocSettings, doc_path, location)
+        if ok and type(dir) == "string" and dir ~= "" then
+            local candidate = dir .. "/pencil_strokes.lua"
+            if candidate ~= current and lfs.attributes(candidate, "mode") == "file" then
+                return candidate
+            end
+        end
+    end
+    return nil
+end
+
+-- Bring pencil_strokes.lua (and the annotation previews) to where this book's
+-- ink belongs now, when it was saved somewhere else: after the book was
+-- renamed or moved, or after "Book metadata location" changed (#12).
 function Pencil:migrateStrokesFileIfNeeded()
     local current = self:getStrokesFilePath()
     local settings = self.ui and self.ui.doc_settings
@@ -6448,18 +6537,31 @@ function Pencil:migrateStrokesFileIfNeeded()
         return current
     end
 
-    local previous = settings:readSetting(STROKES_PATH_SETTING)
-    if type(previous) ~= "string" or previous == "" or previous == current
-            or lfs.attributes(previous, "mode") ~= "file" then
-        return current
+    local previous = self:findPreviousStrokesFile(current)
+    if not previous then return current end
+
+    -- The new sidecar folder may not exist yet: KOReader only creates it when
+    -- it next saves the book's metadata.
+    local new_sidecar = current:match("^(.*)/[^/]+$")
+    if new_sidecar and lfs.attributes(new_sidecar, "mode") ~= "directory" then
+        local made, make_err = require("util").makePath(new_sidecar)
+        if not made then
+            logger.warn("Pencil: cannot create sidecar folder", new_sidecar, "error:", make_err,
+                "- keeping ink at", previous)
+            self._sidecar_dir_cache = { path = self.ui.document.file,
+                dir = previous:match("^(.*)/[^/]+$") }
+            return previous
+        end
     end
 
     local old_sidecar = previous:match("^(.*)/[^/]+$")
-    local moved, err = os.rename(previous, current)
+    local moved, err = moveFile(previous, current)
     if not moved then
+        -- Keep using the old file rather than starting an empty one here.
         logger.warn("Pencil: failed to move strokes file from", previous,
             "to", current, "error:", err)
-        return current
+        self._sidecar_dir_cache = { path = self.ui.document.file, dir = old_sidecar }
+        return previous
     end
 
     self:rememberStrokesFilePath(current)
@@ -6473,7 +6575,7 @@ function Pencil:migrateStrokesFileIfNeeded()
         local old_images = old_sidecar .. "/pencil_images"
         if lfs.attributes(old_images, "mode") == "directory"
                 and not lfs.attributes(new_images, "mode") then
-            local moved_images, images_err = os.rename(old_images, new_images)
+            local moved_images, images_err = moveDir(old_images, new_images)
             if moved_images then
                 logger.info("Pencil: moved annotation images to", new_images)
             else
@@ -6483,12 +6585,18 @@ function Pencil:migrateStrokesFileIfNeeded()
         end
     end
 
-    -- rmdir only succeeds when the legacy sidecar is empty. If KOReader or
-    -- another plugin left data there, it is preserved without extra handling.
+    -- Remove the old sidecar folder if that left it empty (KOReader's own
+    -- helper only ever removes empty folders). If KOReader or another plugin
+    -- still keeps data there, it stays.
     if old_sidecar then
-        local removed = lfs.rmdir(old_sidecar)
-        if removed then
-            logger.info("Pencil: removed empty legacy sidecar", old_sidecar)
+        -- KOReader's helper also prunes the empty parent folders it made under
+        -- docsettings/ or hash/; plain rmdir is the fallback.
+        pcall(DocSettings.removeSidecarDir, old_sidecar)
+        if lfs.attributes(old_sidecar, "mode") == "directory" then
+            lfs.rmdir(old_sidecar)
+        end
+        if lfs.attributes(old_sidecar, "mode") ~= "directory" then
+            logger.info("Pencil: removed empty old sidecar", old_sidecar)
         end
     end
 
@@ -6621,11 +6729,6 @@ function Pencil:strokeToSaveable(stroke)
         -- array of {x=,y=} tables, so the serializer doesn't walk every point.
         p = PencilGeometry.packPoints(stroke.points),
         color_name = stroke.color_name,  -- Save color name for persistence
-        transcription = stroke.transcription,
-        transcription_group_id = stroke.transcription_group_id,
-        transcription_language = stroke.transcription_language,
-        transcription_datetime = stroke.transcription_datetime,
-        transcription_engine = stroke.transcription_engine,
         -- PDF export: points in native page coordinates (packed like `p`) and
         -- the zoom they were drawn at, so embedding doesn't depend on the
         -- page on screen at close. `embedded` is only set once the ink has
@@ -6681,12 +6784,6 @@ function Pencil:strokeFromSaved(saved)
         color_name = saved.color_name,
         alpha = alpha,
         datetime = saved.datetime,
-        points = saved.points,
-        transcription = saved.transcription,
-        transcription_group_id = saved.transcription_group_id,
-        transcription_language = saved.transcription_language,
-        transcription_datetime = saved.transcription_datetime,
-        transcription_engine = saved.transcription_engine,
         points = points,
         page_points = unpackPagePoints(saved.pp),
         _pp_packed = type(saved.pp) == "string" and saved.pp ~= "" and saved.pp or nil,

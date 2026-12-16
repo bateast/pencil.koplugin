@@ -63,6 +63,8 @@ Earlier releases of this plugin required replacing KOReader's `/frontend/device/
 
 If you can't update KOReader, use [release 0.5.0](https://github.com/mysticknits/pencil.koplugin/releases/tag/0.5.0) or earlier. Those releases include the `input.lua` file and installation instructions for KOReader 2026.03 "Snowflake".
 
+**Don't go back to 0.5.0 on books you've written in with 0.6.0 or newer.** From 0.6.0, Pencil saves ink in a new, much smaller format that older versions can't read, and opening those books in an older version can erase their ink. Back up your books' `.sdr` folders before switching versions.
+
 ## Configuring the Pencil Plugin
 
 1. Enable the plugin from the Pencil menu (Top menu > More tools > Pencil > Enabled)
@@ -93,7 +95,7 @@ Built from core KOReader widgets only. It does not exist while you draw: it's cr
 ## Questions or Issues with the Plugin
 
 If you have any questions or a feature request, please submit an issue in this repo.
-If you're experiencing issues with the plugin, please enable input debug mode in the Pencil menu, reproduce the issue, and include the debug log file in your issue report. On a Kobo the log is at `.adds/koreader/pencil_input_debug.log`, and **Clear debug log** in the Pencil menu starts a fresh one.
+If you're experiencing issues with the plugin, please enable input debug mode in the Pencil menu, reproduce the issue, and include the debug log file in your issue report. On a Kobo the log is at `.adds/koreader/pencil_input_debug.log`, and **Clear debug log** in the Pencil menu starts a fresh one. **Show annotation status** in the Pencil menu shows where this book's ink is saved and how many strokes each page has, which is also handy to include.
 
 ## Experimental Features
 
@@ -120,6 +122,8 @@ Draw horizontal lines under the text, lifting between lines, then hold at the en
 ### Text highlight (side button)
 
 When enabled, holding the stylus side button while dragging across words creates a KOReader text highlight, like long-pressing and choosing Highlight. When disabled, the side button draws a freehand highlighter stroke instead.
+
+In EPUBs, a highlight can cross pages: drag into the bottom-right corner to carry on onto the next page, or into the top-left corner to go back. When you lift the pen, the highlight is saved and you're back on the page you started on. This uses KOReader's "Auto-scroll when selection reaches a corner" setting, which is on by default.
 
 **To enable:** Pencil menu > Experimental > Text highlight (side button)
 
